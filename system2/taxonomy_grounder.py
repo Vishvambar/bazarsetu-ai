@@ -170,7 +170,7 @@ CURATED_ONDC_LEAVES: Tuple[ONDCLeafEntry, ...] = (
         "Hand-Painted Stone & Decor",
         "Decorative Home Accent",
         "a hand-painted white marble pillar candle stand or ornate gold jewellery box",
-        ("marble stand", "pillar stand", "gold jewellery box", "home decor"),
+        ("marble stand", "pillar stand", "gold jewellery box", "marble"),
     ),
     # ── ONDC:RET12 (Fashion, Handloom Sarees, Ethnic Wear, Footwear) ──
     ONDCLeafEntry(
