@@ -14,7 +14,7 @@ import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Union
+from typing import Any, Callable, List, Optional, Sequence, Union
 
 import numpy as np
 from PIL import Image
@@ -34,6 +34,20 @@ def l2_normalize(vec: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(arr, axis=1, keepdims=True)
     norms = np.where(norms > 1e-12, norms, 1.0)
     return arr / norms
+
+
+def extract_feature_tensor(out: Any) -> Any:
+    """Extract embedding tensor whether transformers returns a Tensor or BaseModelOutputWithPooling."""
+    if hasattr(out, "detach"):
+        return out
+    for attr in ("pooler_output", "image_embeds", "text_embeds"):
+        val = getattr(out, attr, None)
+        if val is not None and hasattr(val, "detach"):
+            return val
+    last_hidden = getattr(out, "last_hidden_state", None)
+    if last_hidden is not None and hasattr(last_hidden, "detach"):
+        return last_hidden[:, 0]
+    raise TypeError(f"Unsupported SigLIP feature output type: {type(out).__name__}")
 
 
 @dataclass
@@ -86,7 +100,10 @@ class SigLIPEncoder:
             logger.info("Loading SigLIP backbone (%s) on %s (%s)...", self.cfg.model_id, device, dtype)
 
             self._processor = AutoProcessor.from_pretrained(self.cfg.model_id)
-            self._model = AutoModel.from_pretrained(self.cfg.model_id, torch_dtype=dtype)
+            try:
+                self._model = AutoModel.from_pretrained(self.cfg.model_id, dtype=dtype)
+            except TypeError:
+                self._model = AutoModel.from_pretrained(self.cfg.model_id, torch_dtype=dtype)
             self._model.to(device)
             self._model.eval()
             logger.info("SigLIP loaded cleanly on %s.", device)
@@ -117,7 +134,8 @@ class SigLIPEncoder:
                 inputs["pixel_values"] = inputs["pixel_values"].to(torch.float16)
             with torch.inference_mode():
                 features = self._model.get_image_features(**inputs)
-            vec = features.detach().float().cpu().numpy()[0]
+            tensor = extract_feature_tensor(features)
+            vec = tensor.detach().float().cpu().numpy()[0]
         return l2_normalize(vec)
 
     def encode_texts(self, prompts: Sequence[str]) -> np.ndarray:
@@ -138,6 +156,7 @@ class SigLIPEncoder:
             inputs = {k: v.to(self._device) for k, v in inputs.items()}
             with torch.inference_mode():
                 features = self._model.get_text_features(**inputs)
-            mat = features.detach().float().cpu().numpy()
+            tensor = extract_feature_tensor(features)
+            mat = tensor.detach().float().cpu().numpy()
         return l2_normalize(mat)
 

@@ -23,7 +23,7 @@ from eval.test_system2_engine import _sample_valid_payload
 from system2.engine import PATCH_SIZE, System2Config, System2Engine
 from system2.question_generator import apply_mcq_answers, generate_product_mcqs
 from system2.schemas import ProductIntelligenceOutput
-from system2.siglip_encoder import SigLIPEncoder
+from system2.siglip_encoder import SigLIPEncoder, extract_feature_tensor
 from system2.taxonomy_grounder import CURATED_ONDC_LEAVES, TaxonomyGrounder
 from system2.visual_search import (
     VisualDuplicateIndex,
@@ -270,6 +270,15 @@ class Step5AndStep6Tests(unittest.TestCase):
         self.assertEqual(confirmed.materials[0].confidence, 1.0)
         self.assertEqual(confirmed.audit_telemetry.needs_seller_review, [])
         self.assertEqual(specs["vessel_capacity"], "Medium (500 ml - 1.2 L / 6-8 in)")
+
+    def test_extract_feature_tensor_supports_tensor_and_pooling_output(self) -> None:
+        from types import SimpleNamespace
+        import torch
+
+        t = torch.ones((2, 768))
+        self.assertIs(extract_feature_tensor(t), t)
+        pooled = SimpleNamespace(pooler_output=t, last_hidden_state=None)
+        self.assertIs(extract_feature_tensor(pooled), t)
 
 
 def l2_normalize_vec(v: np.ndarray) -> np.ndarray:
