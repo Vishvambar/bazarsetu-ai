@@ -50,6 +50,7 @@ from api.schemas import (
 )
 from config import CONFIG
 from core.device import DEVICE_MGR
+from core.product_master import resolve_within_base
 from pipeline.orchestrator import PipelineExecutionResult, System1Pipeline
 from system2.engine import System2Engine
 from system2.question_generator import apply_mcq_answers, generate_product_mcqs
@@ -851,7 +852,7 @@ def _resolve_system2_views(product_id: str, explicit_views: Optional[Dict[str, s
     if explicit_views:
         return dict(explicit_views)
 
-    product_root = CONFIG.storage_root / "products" / product_id
+    product_root = resolve_within_base(CONFIG.storage_root / "products", product_id)
     for folder_name in ("marketplace", "cutouts", "original"):
         sub = product_root / folder_name
         if sub.exists():
@@ -975,7 +976,7 @@ async def _execute_system2_pipeline(product_id: str, req: System2AnalyzeRequest)
         )
 
         # Persist alongside Product Master metadata
-        meta_dir = CONFIG.storage_root / "products" / product_id / "metadata"
+        meta_dir = resolve_within_base(CONFIG.storage_root / "products", product_id, "metadata")
         meta_dir.mkdir(parents=True, exist_ok=True)
         s2_meta_path = meta_dir / "system2_intelligence.json"
         s2_meta_path.write_text(
@@ -1160,7 +1161,12 @@ async def verify_system2_mcqs(product_id: str, req: System2VerifyQuestionsReques
     entry["catalog_specs"] = merged_specs
     entry["needs_seller_review"] = list(confirmed.audit_telemetry.needs_seller_review)
 
-    s2_meta_path = CONFIG.storage_root / "products" / product_id / "metadata" / "system2_intelligence.json"
+    s2_meta_path = resolve_within_base(
+        CONFIG.storage_root / "products",
+        product_id,
+        "metadata",
+        "system2_intelligence.json",
+    )
     if s2_meta_path.exists():
         try:
             saved = json.loads(s2_meta_path.read_text(encoding="utf-8"))

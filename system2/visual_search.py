@@ -22,6 +22,7 @@ import numpy as np
 from PIL import Image
 
 from config import CONFIG
+from core.product_master import resolve_within_base
 from system2.engine import PATCH_SIZE, System2Engine, compute_patch_aligned_size
 from system2.schemas import ProductIntelligenceOutput
 from system2.siglip_encoder import SigLIPEncoder, l2_normalize
@@ -190,7 +191,7 @@ def resolve_original_image_path(
             return cand
 
     root = Path(storage_root) if storage_root else CONFIG.storage_root
-    orig_dir = root / "products" / product_id / "original"
+    orig_dir = resolve_within_base(root / "products", product_id, "original")
     if orig_dir.exists():
         files = sorted(
             [p for p in orig_dir.iterdir() if p.is_file()],
