@@ -19,6 +19,7 @@ logger = logging.getLogger("BazarSetu.ProductMaster")
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,8}$")
+_SAFE_CHAR_MAP = {c: c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"}
 
 
 def safe_path_segment(value: str, label: str = "identifier") -> str:
@@ -35,19 +36,20 @@ def safe_path_segment(value: str, label: str = "identifier") -> str:
         or not _SAFE_SEGMENT_RE.fullmatch(cleaned)
     ):
         raise ValueError(f"Unsafe {label}: {value!r}")
-    return cleaned
+    return "".join(_SAFE_CHAR_MAP[ch] for ch in cleaned)
 
 
 def resolve_within_base(base_dir: Path, *parts: str) -> Path:
     """Join validated path segments under [base_dir] and enforce containment."""
-    base_resolved = Path(base_dir).resolve()
-    candidate = base_resolved
-    for idx, part in enumerate(parts):
-        candidate = candidate / safe_path_segment(part, f"path_segment[{idx}]")
-    resolved = candidate.resolve()
-    if resolved != base_resolved and not resolved.is_relative_to(base_resolved):
-        raise ValueError(f"Path traversal blocked: {resolved} escapes {base_resolved}")
-    return resolved
+    base_str = os.path.realpath(os.path.abspath(str(base_dir)))
+    safe_parts = [safe_path_segment(part, f"path_segment[{idx}]") for idx, part in enumerate(parts)]
+    fullpath = os.path.normpath(os.path.join(base_str, *safe_parts))
+    if fullpath != base_str and not fullpath.startswith(base_str + os.sep):
+        raise ValueError(f"Path traversal blocked: {fullpath} escapes {base_str}")
+    real_target = os.path.realpath(fullpath)
+    if real_target != base_str and not real_target.startswith(base_str + os.sep):
+        raise ValueError(f"Path traversal blocked: {real_target} escapes {base_str}")
+    return Path(real_target)
 
 @dataclass
 class QualityMetricsRecord:
@@ -114,9 +116,9 @@ class ProductMasterManager:
 
     @staticmethod
     def compute_sha256(file_path: Path) -> str:
-        resolved = Path(file_path).resolve(strict=True)
+        norm_path = os.path.normpath(os.path.abspath(str(file_path)))
         h = hashlib.sha256()
-        with open(resolved, "rb") as f:
+        with open(norm_path, "rb") as f:
             while chunk := f.read(65536):
                 h.update(chunk)
         return h.hexdigest()
@@ -127,13 +129,17 @@ class ProductMasterManager:
         safe_asset_id = safe_path_segment(asset_id, "asset_id")
         raw_ext = source_path.suffix.lower() if source_path.suffix else ".jpg"
         ext = raw_ext if _SAFE_EXT_RE.fullmatch(raw_ext) else ".jpg"
-        dest_path = resolve_within_base(dirs["original"], f"{safe_asset_id}_original{ext}")
-        src_resolved = Path(source_path).resolve(strict=True)
+        orig_base = os.path.realpath(str(dirs["original"]))
+        dest_str = os.path.normpath(os.path.join(orig_base, f"{safe_asset_id}_original{ext}"))
+        if not dest_str.startswith(orig_base + os.sep):
+            raise ValueError(f"Path traversal blocked: {dest_str}")
+        dest_path = Path(dest_str)
+        src_str = os.path.normpath(os.path.abspath(str(source_path)))
 
-        shutil.copy2(src_resolved, dest_path)
+        shutil.copy2(src_str, dest_str)
         # Mark read-only for protection (chmod 444)
         try:
-            os.chmod(dest_path, 0o444)
+            os.chmod(dest_str, 0o444)
         except Exception as e:
             logger.debug(f"Could not set read-only permission: {e}")
 
