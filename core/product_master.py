@@ -108,6 +108,7 @@ class ProductMasterManager:
             "cutouts": base / "cutouts",
             "marketplace": base / "marketplace",
             "thumbnails": base / "thumbnails",
+            "audio": base / "audio",
             "metadata": base / "metadata",
         }
         for d in dirs.values():
@@ -145,6 +146,47 @@ class ProductMasterManager:
 
         file_hash = self.compute_sha256(dest_path)
         logger.info(f"Stored immutable original: {dest_path} (SHA-256: {file_hash[:12]}...)")
+        return dest_path, file_hash
+
+    _ALLOWED_AUDIO_EXTS = frozenset({".wav", ".m4a", ".ogg", ".mp3"})
+
+    def store_audio(
+        self,
+        product_id: str,
+        source_path: Path,
+        clip_id: str,
+        step_label: Optional[str] = None,
+    ) -> Tuple[Path, str]:
+        """Copies raw uploaded audio untouched into write-protected audio/ dir and returns destination and SHA-256."""
+        dirs = self.init_bundle(product_id)
+        safe_clip_id = safe_path_segment(clip_id, "clip_id")
+        raw_ext = source_path.suffix.lower() if source_path.suffix else ""
+        if raw_ext not in self._ALLOWED_AUDIO_EXTS:
+            raise ValueError(
+                f"Unsupported audio extension {raw_ext!r}; allowed: {sorted(self._ALLOWED_AUDIO_EXTS)}"
+            )
+        suffix_part = ""
+        if step_label is not None and step_label.strip():
+            safe_step = safe_path_segment(step_label.strip(), "step_label")
+            suffix_part = f"_{safe_step}"
+
+        audio_base = os.path.realpath(str(dirs["audio"]))
+        dest_str = os.path.normpath(
+            os.path.join(audio_base, f"{safe_clip_id}{suffix_part}{raw_ext}")
+        )
+        if not dest_str.startswith(audio_base + os.sep):
+            raise ValueError(f"Path traversal blocked: {dest_str}")
+        dest_path = Path(dest_str)
+        src_str = os.path.normpath(os.path.abspath(str(source_path)))
+
+        shutil.copy2(src_str, dest_str)
+        try:
+            os.chmod(dest_str, 0o444)
+        except Exception as e:
+            logger.debug(f"Could not set read-only permission on audio: {e}")
+
+        file_hash = self.compute_sha256(dest_path)
+        logger.info(f"Stored immutable audio: {dest_path} (SHA-256: {file_hash[:12]}...)")
         return dest_path, file_hash
 
     def save_metadata(self, record: ProcessingAssetRecord) -> Path:

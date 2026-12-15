@@ -43,6 +43,10 @@ from api.schemas import (
     System2StatusResponse,
     System2VerifyQuestionsRequest,
     System2VerifyQuestionsResponse,
+    System3VoiceResponse,
+    System4FuseResponse,
+    System4ResolveRequest,
+    System4ResolveResponse,
     TapRefineRequest,
     UploadResponse,
     VisualDuplicateSearchRequest,
@@ -62,6 +66,14 @@ from system2.visual_search import (
     escalate_label_inspection,
     should_escalate_label,
 )
+from system3 import (
+    ASRTimeoutError,
+    ASRUpstreamError,
+    Gemma4VoiceExtractor,
+    System3VoiceEngine,
+    UploadedClipInput,
+)
+from system4 import fuse_product_modalities, resolve_multimodal_record
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("BazarSetu.API")
@@ -100,6 +112,7 @@ system2_engine: Optional[System2Engine] = None
 siglip_encoder: Optional[SigLIPEncoder] = None
 taxonomy_grounder: Optional[TaxonomyGrounder] = None
 visual_index: Optional[VisualDuplicateIndex] = None
+system3_engine: Optional[System3VoiceEngine] = None
 executor = ThreadPoolExecutor(max_workers=max(2, DEVICE_MGR.device_count * 2))
 system2_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="system2-gpu1")
 MAIN_EVENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
@@ -146,6 +159,17 @@ def get_visual_index() -> VisualDuplicateIndex:
     if visual_index is None:
         visual_index = VisualDuplicateIndex(encoder=get_siglip_encoder())
     return visual_index
+
+
+def get_system3_engine() -> System3VoiceEngine:
+    global system3_engine
+    if system3_engine is None:
+        extractor = Gemma4VoiceExtractor(system2_engine=system2_engine)
+        system3_engine = System3VoiceEngine(
+            storage_root=CONFIG.storage_root,
+            extractor=extractor,
+        )
+    return system3_engine
 
 def _load_catalog_store():
     global CATALOG_DB
@@ -1241,6 +1265,165 @@ async def search_visual_duplicates(req: VisualDuplicateSearchRequest):
             for m in dup_res.matches
         ],
     )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# System 3 (Voice Intelligence) & System 4 (Multimodal Fusion & Resolution)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@app.post(
+    "/api/v1/system3/voice/{product_id}",
+    response_model=System3VoiceResponse,
+    status_code=status.HTTP_200_OK,
+    tags=["System 3 - Voice Intelligence"],
+)
+async def process_system3_voice(
+    product_id: str,
+    files: List[UploadFile] = File(..., description="1 or more audio clips (.wav, .m4a, .ogg, .mp3)"),
+    step_labels: Optional[List[str]] = Form(None, description="Optional step labels matching files: name|material|pricing|dimensions"),
+):
+    """
+    Archive raw audio, run audio quality gate, transcribe via ASR, extract & normalize
+    structured attributes, and persist metadata/system3_voice.json.
+    """
+    try:
+        safe_pid = safe_path_segment(product_id, "product_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    temp_dir = CONFIG.storage_root / "temp_uploads"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    temp_paths: List[Path] = []
+    clip_inputs: List[UploadedClipInput] = []
+
+    try:
+        for idx, upload in enumerate(files):
+            orig_name = Path(upload.filename or f"clip_{idx}.wav")
+            ext = orig_name.suffix.lower() if orig_name.suffix else ".wav"
+            tmp_path = temp_dir / f"s3_{safe_pid}_{uuid.uuid4().hex[:8]}{ext}"
+            with open(tmp_path, "wb") as f:
+                shutil.copyfileobj(upload.file, f)
+            temp_paths.append(tmp_path)
+
+            label: Optional[str] = None
+            if step_labels and idx < len(step_labels):
+                cleaned_label = step_labels[idx].strip()
+                label = cleaned_label if cleaned_label else None
+
+            clip_inputs.append(UploadedClipInput(source_path=tmp_path, step_label=label))
+
+        engine = get_system3_engine()
+        loop = asyncio.get_running_loop()
+
+        try:
+            rejected, segments, step_transcripts, detected_language = await loop.run_in_executor(
+                executor,
+                lambda: engine.archive_and_transcribe(safe_pid, clip_inputs),
+            )
+        except ASRTimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc))
+        except ASRUpstreamError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        if rejected is not None:
+            return System3VoiceResponse(
+                product_id=safe_pid,
+                status=rejected.status,
+                quality_code=rejected.quality_code,
+                seller_message=rejected.seller_message,
+                result=rejected,
+            )
+
+        needs_gpu1 = (
+            isinstance(engine.extractor, Gemma4VoiceExtractor)
+            and engine.extractor.is_llm_ready
+        )
+        if needs_gpu1:
+            gpu1_lock = _get_system2_gpu1_lock()
+            async with gpu1_lock:
+                out = await loop.run_in_executor(
+                    system2_executor,
+                    lambda: engine.extract_and_persist(
+                        safe_pid, segments, step_transcripts, detected_language
+                    ),
+                )
+        else:
+            out = await loop.run_in_executor(
+                executor,
+                lambda: engine.extract_and_persist(
+                    safe_pid, segments, step_transcripts, detected_language
+                ),
+            )
+
+        return System3VoiceResponse(
+            product_id=safe_pid,
+            status=out.status,
+            quality_code=out.quality_code,
+            seller_message=out.seller_message,
+            result=out,
+        )
+    finally:
+        for p in temp_paths:
+            try:
+                if p.exists():
+                    p.unlink()
+            except Exception:
+                pass
+
+
+@app.post(
+    "/api/v1/system4/fuse/{product_id}",
+    response_model=System4FuseResponse,
+    status_code=status.HTTP_200_OK,
+    tags=["System 4 - Multimodal Fusion & Contradiction Detection"],
+)
+async def fuse_system4_product(product_id: str):
+    """Fuse saved System 2 and/or System 3 outputs into system4_multimodal.json."""
+    try:
+        safe_pid = safe_path_segment(product_id, "product_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    loop = asyncio.get_running_loop()
+    try:
+        record = await loop.run_in_executor(
+            executor,
+            lambda: fuse_product_modalities(safe_pid, storage_root=CONFIG.storage_root),
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    return System4FuseResponse(product_id=safe_pid, result=record)
+
+
+@app.post(
+    "/api/v1/system4/resolve/{product_id}",
+    response_model=System4ResolveResponse,
+    status_code=status.HTTP_200_OK,
+    tags=["System 4 - Multimodal Fusion & Contradiction Detection"],
+)
+async def resolve_system4_conflicts(product_id: str, req: System4ResolveRequest):
+    """Apply seller conflict resolutions onto system4_multimodal.json."""
+    try:
+        safe_pid = safe_path_segment(product_id, "product_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    loop = asyncio.get_running_loop()
+    try:
+        record = await loop.run_in_executor(
+            executor,
+            lambda: resolve_multimodal_record(
+                safe_pid, req.answers, storage_root=CONFIG.storage_root
+            ),
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    return System4ResolveResponse(product_id=safe_pid, result=record)
 
 
 

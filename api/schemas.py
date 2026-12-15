@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from system2.schemas import ProductIntelligenceOutput, ProductMCQ
+from system3.schemas import VoiceIntelligenceOutput
+from system4.schemas import MultimodalProductRecord
 
 class JobStatus(str, Enum):
     UPLOADED = "UPLOADED"
@@ -224,5 +226,27 @@ class VisualDuplicateSearchResponse(BaseModel):
     threshold: float
     has_duplicates: bool
     matches: List[DuplicateCandidateInfo] = Field(default_factory=list)
+
+
+class System3VoiceResponse(BaseModel):
+    product_id: str
+    status: str
+    quality_code: str
+    seller_message: str
+    result: VoiceIntelligenceOutput
+
+
+class System4FuseResponse(BaseModel):
+    product_id: str
+    result: MultimodalProductRecord
+
+
+class System4ResolveRequest(BaseModel):
+    answers: Dict[str, Any] = Field(default_factory=dict)
+
+
+class System4ResolveResponse(BaseModel):
+    product_id: str
+    result: MultimodalProductRecord
 
 
