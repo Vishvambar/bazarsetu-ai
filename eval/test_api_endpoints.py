@@ -77,6 +77,32 @@ def run_tests():
     data = r.json()
     print("POST /api/v1/bpp/upload-image (raw) ->", data["url"])
 
+    print("\n=== 4b. Testing Flutter upload-image Route (Batch Gallery_0 Studio Mode) ===")
+    img_bytes = create_dummy_image_bytes()
+    r = client.post(
+        "/api/v1/bpp/upload-image",
+        files={"file": ("angle_0.jpg", img_bytes, "image/jpeg")},
+        data={"catalog_id": "test_craft_001", "image_type": "gallery_0", "force": "true"},
+        headers={"x-forwarded-proto": "https"}
+    )
+    assert r.status_code == 200, f"gallery_0 failed: {r.text}"
+    data = r.json()
+    assert "/marketplace/" in data["studio_image_url"], f"gallery_0 must return marketplace studio image, got: {data['studio_image_url']}"
+    assert data["studio_image_url"].startswith("https://"), f"Expected https:// with x-forwarded-proto, got: {data['studio_image_url']}"
+    print("POST /api/v1/bpp/upload-image (gallery_0) ->", data["studio_image_url"])
+
+    print("\n=== 4c. Testing Flutter upload-image Route (raw_gallery_0 Raw Mode) ===")
+    img_bytes = create_dummy_image_bytes()
+    r = client.post(
+        "/api/v1/bpp/upload-image",
+        files={"file": ("angle_0_raw.jpg", img_bytes, "image/jpeg")},
+        data={"catalog_id": "test_craft_001", "image_type": "raw_gallery_0", "force": "true"}
+    )
+    assert r.status_code == 200
+    data = r.json()
+    assert "/original/" in data["url"], f"raw_gallery_0 must stay in original/, got: {data['url']}"
+    print("POST /api/v1/bpp/upload-image (raw_gallery_0) ->", data["url"])
+
     print("\n=== 5. Testing ONDC BPP Publish (ONDC par Prakashan Karein) ===")
     payload = {
         "catalog_id": "test_craft_001",

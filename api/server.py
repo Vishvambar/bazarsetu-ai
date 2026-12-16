@@ -606,6 +606,8 @@ async def process_studio_image_sync(
     """
     catalog_id = catalog_id or f"craft_{uuid.uuid4().hex[:10]}"
     base_url = str(request.base_url).rstrip("/")
+    if request.headers.get("x-forwarded-proto") == "https" and base_url.startswith("http://"):
+        base_url = "https://" + base_url[len("http://"):]
     suffix = Path(file.filename or "photo.jpg").suffix or ".jpg"
 
     temp_dir = CONFIG.storage_root / "temp_uploads"
@@ -678,6 +680,8 @@ async def bpp_upload_image(
     """
     catalog_id = catalog_id or f"craft_{uuid.uuid4().hex[:10]}"
     base_url = str(request.base_url).rstrip("/")
+    if request.headers.get("x-forwarded-proto") == "https" and base_url.startswith("http://"):
+        base_url = "https://" + base_url[len("http://"):]
     suffix = Path(file.filename or "photo.jpg").suffix or ".jpg"
 
     temp_dir = CONFIG.storage_root / "temp_uploads"
@@ -689,7 +693,8 @@ async def bpp_upload_image(
 
     try:
         engine = get_pipeline_engine()
-        if image_type == "studio":
+        is_studio_or_gallery = image_type == "studio" or image_type.startswith("gallery_")
+        if is_studio_or_gallery:
             res: PipelineExecutionResult = engine.process_single(
                 temp_file, product_id=catalog_id, force=force
             )
@@ -702,7 +707,7 @@ async def bpp_upload_image(
             raw_url = f"{base_url}/storage/{p_orig.relative_to(CONFIG.storage_root).as_posix()}" if p_orig else ""
             thumb_url = f"{base_url}/storage/{p_thumb.relative_to(CONFIG.storage_root).as_posix()}" if p_thumb else ""
 
-            if res.status == "COMPLETED":
+            if res.status == "COMPLETED" and image_type == "studio":
                 _maybe_auto_trigger_system2(
                     product_id=catalog_id,
                     front_path=res.marketplace_image_path or res.cutout_path or res.original_path,
@@ -711,8 +716,8 @@ async def bpp_upload_image(
             return BppUploadImageResponse(
                 status="UPLOADED",
                 url=studio_url,
-                filename=file.filename or f"{catalog_id}_studio.webp",
-                image_type="studio",
+                filename=file.filename or f"{catalog_id}_{image_type}.webp",
+                image_type=image_type,
                 storage="system1_product_master",
                 asset_id=res.asset_id,
                 catalog_id=catalog_id,
