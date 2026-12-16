@@ -114,4 +114,7 @@ for i in range(torch.cuda.device_count()):
     print(f"  cuda:{i} -> {torch.cuda.get_device_name(i)} ({torch.cuda.get_device_properties(i).total_memory / (1024**3):.2f} GB)")
 '
 
+echo "=== Installing Optional SAM 2 Interactive Refiner ==="
+python3 -c "import sam2" 2>/dev/null || pip install -q --no-deps git+https://github.com/facebookresearch/sam2.git hydra-core iopath || echo "WARNING: sam2 install skipped; GrabCut interactive fallback will be used."
+
 echo "=== Setup Complete. Ready for Inference ==="

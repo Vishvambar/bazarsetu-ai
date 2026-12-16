@@ -161,6 +161,40 @@ def run_tests():
     assert r.status_code == 200
     print(f"GET /v1/jobs/{job_id} -> Status:", r.json()["status"])
 
+    print("\n=== 9. Testing Interactive Cutout Refinement (/bpp/products/{id}/refine) ===")
+    r = client.post(
+        "/api/v1/bpp/products/test_craft_001/refine",
+        json={
+            "points": [
+                {"norm_x": 0.5, "norm_y": 0.5, "is_foreground": True},
+                {"norm_x": 0.1, "norm_y": 0.1, "is_foreground": False},
+            ],
+            "reset_to_auto": False,
+        },
+        headers={"x-forwarded-proto": "https"},
+    )
+    assert r.status_code == 200, f"Refine failed: {r.text}"
+    ref_data = r.json()
+    assert ref_data["catalog_id"] == "test_craft_001"
+    assert "/marketplace/" in ref_data["studio_image_url"]
+    assert ref_data["studio_image_url"].startswith("https://")
+    print("POST /api/v1/bpp/products/test_craft_001/refine (pins) ->", ref_data["method_used"], ref_data["studio_image_url"])
+
+    r_reset = client.post(
+        "/api/v1/bpp/products/test_craft_001/refine",
+        json={"points": [], "reset_to_auto": True},
+    )
+    assert r_reset.status_code == 200, f"Refine reset failed: {r_reset.text}"
+    assert r_reset.json()["method_used"] == "BIREFNET_AUTO"
+    print("POST /api/v1/bpp/products/test_craft_001/refine (reset) ->", r_reset.json()["method_used"])
+
+    r_404 = client.post(
+        "/api/v1/bpp/products/missing_product_xyz/refine",
+        json={"points": [{"norm_x": 0.5, "norm_y": 0.5, "is_foreground": True}]},
+    )
+    assert r_404.status_code == 404
+    print("POST /api/v1/bpp/products/missing_product_xyz/refine -> 404 OK")
+
     print("\n" + "=" * 50)
     print(" ALL API INTEGRATION TESTS PASSED (100% GREEN) ")
     print("=" * 50)
