@@ -87,8 +87,13 @@ def launch_cloudflare_tunnel(port: int = 8000) -> str:
 def launch_ngrok_tunnel(token: str, port: int = 8000) -> str:
     """Spawns ngrok tunnel using pyngrok."""
     try:
-        from pyngrok import ngrok
-        ngrok.set_auth_token(token)
+        from pyngrok import conf, ngrok
+        try:
+            ngrok.set_auth_token(token)
+        except Exception as e:
+            if "already set" not in str(e).lower():
+                raise
+            conf.get_default().auth_token = token
         tunnel = ngrok.connect(port)
         return tunnel.public_url.replace("http://", "https://")
     except ImportError:
