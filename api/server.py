@@ -26,7 +26,6 @@ from api.schemas import (
     ArtisanListingPayload,
     BatchUploadResponse,
     BppUploadImageResponse,
-    CutoutRefinementResponse,
     DuplicateCandidateInfo,
     FidelityInfo,
     HealthResponse,
@@ -34,7 +33,6 @@ from api.schemas import (
     JobStatusResponse,
     LatencyInfo,
     ListingsListResponse,
-    ProductRefineRequest,
     PublishResponse,
     SellerApprovalRequest,
     SellerApprovalResponse,
@@ -886,152 +884,6 @@ def bpp_approve_product_listing(product_id: str, req: SellerApprovalRequest):
 def bpp_refine_segmentation(job_id: str, req: TapRefineRequest):
     """BPP alias for SAM 2 tap coordinate refinement."""
     return refine_segmentation(job_id, req)
-
-
-@app.post(
-    "/api/v1/bpp/products/{product_id}/refine",
-    response_model=CutoutRefinementResponse,
-    status_code=status.HTTP_200_OK,
-    tags=["Artisan App", "Product Image Intelligence"],
-)
-def bpp_refine_product_cutout(
-    product_id: str,
-    req: ProductRefineRequest,
-    request: Request,
-):
-    """
-    Interactive multi-point SAM 2 / GrabCut cutout refinement keyed by product_id.
-    Supports Keep (+) / Remove (-) pins and reset_to_auto (BiRefNet re-segmentation).
-    """
-    try:
-        safe_pid = safe_path_segment(product_id, "product_id")
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-
-    base_url = str(request.base_url).rstrip("/")
-    if request.headers.get("x-forwarded-proto") == "https" and base_url.startswith("http://"):
-        base_url = "https://" + base_url[len("http://"):]
-
-    engine = get_pipeline_engine()
-    dirs = engine.master_manager.init_bundle(safe_pid)
-
-    orig_path: Optional[Path] = None
-    resolved_asset_id: Optional[str] = None
-    if req.asset_id:
-        try:
-            safe_aid = safe_path_segment(req.asset_id, "asset_id")
-            matches = sorted(dirs["original"].glob(f"{safe_aid}_original*"))
-            if matches:
-                orig_path = matches[0]
-                resolved_asset_id = safe_aid
-        except ValueError:
-            pass
-
-    if orig_path is None:
-        orig_candidates = sorted(
-            [p for p in dirs["original"].iterdir() if p.is_file()],
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if orig_candidates:
-            orig_path = orig_candidates[0]
-            stem = orig_path.stem
-            resolved_asset_id = stem.replace("_original", "") if "_original" in stem else stem
-
-    if orig_path is None or not orig_path.exists():
-        raise HTTPException(
-            status_code=404,
-            detail=f"No raw original image found for product '{safe_pid}'.",
-        )
-
-    raw_url = f"{base_url}/storage/{orig_path.relative_to(CONFIG.storage_root).as_posix()}"
-
-    if req.reset_to_auto or not req.points:
-        res: PipelineExecutionResult = engine.process_single(
-            orig_path, product_id=safe_pid, force=True
-        )
-        p_market = Path(res.marketplace_image_path) if res.marketplace_image_path else None
-        p_thumb = Path(res.thumbnail_path) if res.thumbnail_path else None
-        studio_url = f"{base_url}/storage/{p_market.relative_to(CONFIG.storage_root).as_posix()}" if p_market else ""
-        thumb_url = f"{base_url}/storage/{p_thumb.relative_to(CONFIG.storage_root).as_posix()}" if p_thumb else ""
-        return CutoutRefinementResponse(
-            catalog_id=safe_pid,
-            asset_id=res.asset_id,
-            studio_image_url=studio_url,
-            raw_image_url=raw_url,
-            thumbnail_url=thumb_url,
-            method_used="BIREFNET_AUTO",
-            latency_ms=res.total_latency_ms,
-            seller_message="Reset to automatic AI cutout.",
-        )
-
-    img_bgr = cv2.imread(str(orig_path))
-    if img_bgr is None:
-        raise HTTPException(status_code=500, detail="Could not read original image for refinement.")
-
-    mask_path: Optional[Path] = None
-    if resolved_asset_id:
-        candidate_mask = dirs["masks"] / f"{resolved_asset_id}_mask.png"
-        if candidate_mask.exists():
-            mask_path = candidate_mask
-    if mask_path is None:
-        mask_candidates = sorted(
-            [p for p in dirs["masks"].iterdir() if p.is_file()],
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if mask_candidates:
-            mask_path = mask_candidates[0]
-
-    if mask_path is not None and mask_path.exists():
-        current_mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
-    else:
-        seg_res = engine.segmenters[0].segment(img_bgr)
-        current_mask = seg_res.mask
-
-    refiner = engine.sam2_refiners[0]
-    pin_tuples = [(p.norm_x, p.norm_y, p.is_foreground) for p in req.points]
-    refine_res = refiner.refine_points(
-        image_bgr=img_bgr,
-        current_mask=current_mask,
-        points=pin_tuples,
-    )
-
-    polish_res = engine.stage_f.process(img_bgr, refine_res.refined_mask)
-    render_res = engine.stage_g.render(polish_res.polished_cutout)
-
-    new_asset_id = f"asset_{uuid.uuid4().hex[:12]}"
-    mask_dest = dirs["masks"] / f"{new_asset_id}_mask.png"
-    cutout_dest = dirs["cutouts"] / f"{new_asset_id}_cutout.png"
-    market_dest = dirs["marketplace"] / f"{new_asset_id}_marketplace.webp"
-    thumb_dest = dirs["thumbnails"] / f"{new_asset_id}_thumb.webp"
-
-    cv2.imwrite(str(mask_dest), refine_res.refined_mask)
-    cv2.imwrite(str(cutout_dest), polish_res.polished_cutout)
-    cv2.imwrite(str(market_dest), render_res.marketplace_image, [cv2.IMWRITE_WEBP_QUALITY, 92])
-    cv2.imwrite(str(thumb_dest), render_res.thumbnail_image, [cv2.IMWRITE_WEBP_QUALITY, 85])
-
-    studio_url = f"{base_url}/storage/{market_dest.relative_to(CONFIG.storage_root).as_posix()}"
-    thumb_url = f"{base_url}/storage/{thumb_dest.relative_to(CONFIG.storage_root).as_posix()}"
-
-    logger.info(
-        "[bpp_refine_product_cutout] product_id=%s points=%d method=%s studio_url=%s",
-        safe_pid,
-        len(pin_tuples),
-        refine_res.method_used,
-        studio_url,
-    )
-
-    return CutoutRefinementResponse(
-        catalog_id=safe_pid,
-        asset_id=new_asset_id,
-        studio_image_url=studio_url,
-        raw_image_url=raw_url,
-        thumbnail_url=thumb_url,
-        method_used=refine_res.method_used,
-        latency_ms=refine_res.latency_ms,
-        seller_message=f"Cutout refined ({refine_res.method_used}) with {len(pin_tuples)} pin(s).",
-    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────

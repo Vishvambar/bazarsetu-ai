@@ -67,26 +67,6 @@ class TapRefineRequest(BaseModel):
     norm_y: float = Field(..., ge=0.0, le=1.0, description="Normalized Y coordinate (0.0 to 1.0)")
     is_foreground: bool = Field(True, description="True if foreground tap, False if background tap")
 
-class Sam2TapPin(BaseModel):
-    norm_x: float = Field(..., ge=0.0, le=1.0, description="Normalized X coordinate (0.0 to 1.0)")
-    norm_y: float = Field(..., ge=0.0, le=1.0, description="Normalized Y coordinate (0.0 to 1.0)")
-    is_foreground: bool = Field(True, description="True for Keep (+), False for Remove (-)")
-
-class ProductRefineRequest(BaseModel):
-    points: List[Sam2TapPin] = Field(default_factory=list)
-    reset_to_auto: bool = False
-    asset_id: Optional[str] = None
-
-class CutoutRefinementResponse(BaseModel):
-    catalog_id: str
-    asset_id: str
-    studio_image_url: str
-    raw_image_url: str = ""
-    thumbnail_url: str = ""
-    method_used: str = "SAM2_FP16"
-    latency_ms: float = 0.0
-    seller_message: str = ""
-
 class SellerApprovalRequest(BaseModel):
     seller_approved: bool = Field(..., description="True for 'Sahi Hai', False for rejection")
     feedback_note: Optional[str] = None
