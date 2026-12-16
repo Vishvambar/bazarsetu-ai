@@ -306,7 +306,11 @@ async def root_health(request: Request) -> dict:
 @app.get("/api/v1/bpp/health", tags=["Artisan App"], status_code=status.HTTP_200_OK)
 async def bpp_app_health() -> dict:
     """Quick health check called by Flutter mobile app."""
-    return {"status": "ok", "active_listings": len(CATALOG_DB)}
+    return {
+        "status": "ok",
+        "active_listings": len(CATALOG_DB),
+        "gallery_batch_processing": True,
+    }
 
 @app.get("/health", response_model=HealthResponse, tags=["System"])
 def health_check():
@@ -693,7 +697,10 @@ async def bpp_upload_image(
 
     try:
         engine = get_pipeline_engine()
-        is_studio_or_gallery = image_type == "studio" or image_type.startswith("gallery_")
+        image_type_norm = (image_type or "studio").strip().lower()
+        is_studio_or_gallery = (
+            image_type_norm == "studio" or image_type_norm.startswith("gallery")
+        )
         if is_studio_or_gallery:
             res: PipelineExecutionResult = engine.process_single(
                 temp_file, product_id=catalog_id, force=force
@@ -707,7 +714,15 @@ async def bpp_upload_image(
             raw_url = f"{base_url}/storage/{p_orig.relative_to(CONFIG.storage_root).as_posix()}" if p_orig else ""
             thumb_url = f"{base_url}/storage/{p_thumb.relative_to(CONFIG.storage_root).as_posix()}" if p_thumb else ""
 
-            if res.status == "COMPLETED" and image_type == "studio":
+            logger.info(
+                "[bpp_upload_image] catalog_id=%s image_type=%s mode=STUDIO_PROCESSED status=%s studio_url=%s",
+                catalog_id,
+                image_type,
+                res.status,
+                studio_url,
+            )
+
+            if res.status == "COMPLETED" and image_type_norm == "studio":
                 _maybe_auto_trigger_system2(
                     product_id=catalog_id,
                     front_path=res.marketplace_image_path or res.cutout_path or res.original_path,
@@ -716,7 +731,7 @@ async def bpp_upload_image(
             return BppUploadImageResponse(
                 status="UPLOADED",
                 url=studio_url,
-                filename=file.filename or f"{catalog_id}_{image_type}.webp",
+                filename=file.filename or f"{catalog_id}_{image_type_norm}.webp",
                 image_type=image_type,
                 storage="system1_product_master",
                 asset_id=res.asset_id,
