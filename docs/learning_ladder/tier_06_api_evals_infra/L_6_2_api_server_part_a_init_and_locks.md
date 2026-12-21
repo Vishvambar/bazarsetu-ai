@@ -1,11 +1,12 @@
 # Level 6.2 — API Server Part A: App Setup, Singletons, Locks & System 1 Worker (`api/server.py`, Lines 1–290)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 6.2 — API Server Part A: Setup, Singletons, GPU 1 Lock & Job Runner`
 - **Strict Prerequisites:** `L1`–`L5` (entire core & 4 AI engines), `L6.1` (`api/schemas.py`)
-- **Exact Source Scope:** `api/server.py` (**Lines 1–290**) — FastAPI app, CORS, static mounts (`/storage`, `/uploads`), global dicts/executors, `_get_system2_gpu1_lock`, lazy singleton getters (`get_system2_engine`, `get_siglip_encoder`, `get_taxonomy_grounder`, `get_visual_index`, `get_system3_engine`, `get_pipeline_engine`), `_load_catalog_store` / `_save_catalog_store`, `startup_event`, `_run_pipeline_job`.
+- **Exact Source Scope:** `api/server.py` Part A (`Lines 1–336` — imports, CORS, security helpers, private `/storage` & `/uploads`, `DurableStore`, `WeakKeyDictionary` GPU locks, startup)
 - **What You Will Own After This Level:**
   1. Explain **why `_SYSTEM2_GPU1_LOCKS` is keyed per `asyncio` event loop ID** (crucial Python 3.10+ async test pattern!).
   2. Trace the full background job state machine inside `_run_pipeline_job` (`UPLOADED → PROCESSING → VALIDATING → COMPLETED | ACTION_REQUIRED | FAILED`) + auto-triggering System 2.
@@ -185,4 +186,11 @@ def _run_pipeline_job(job_id: str, temp_image_path: Path, product_id: str, force
    <details><summary>Reveal Answer</summary>`None`, because `get_system3_engine()` (line 167) passes the module global `system2_engine` as it stands at initialization time instead of calling `get_system2_engine()`.</details>
 3. **Production Failure:** A Kaggle tunnel restarts after 4 hours. What happens to `JOBS_DB`, `SYSTEM2_JOBS_DB`, and `CATALOG_DB`?
    <details><summary>Reveal Answer</summary>`JOBS_DB` and `SYSTEM2_JOBS_DB` vanish completely (in-memory dicts only), while `CATALOG_DB` reloads from `storage/active_listings.json` (and System 2/3/4 outputs remain on disk in `metadata/*.json` without being rehydrated into `SYSTEM2_JOBS_DB`).</details>
+
+---
+### v3.1 Surgical Code Sync (`api/server.py`, Lines 1–336)
+- **Security & Storage Helpers (`lines 126–206`):** `_check_api_key`, `_resolve_seller_id`, `_save_upload_limited`, `_assert_within_storage_root`, `serve_public_storage_asset`, `block_private_uploads`. Deep line-by-line walkthrough lives in [L_6_6b_api_server_part_f_drafts_pricing_obs.md](L_6_6b_api_server_part_f_drafts_pricing_obs.md).
+- **Durable Store & Locks (`lines 231–254`):** `get_durable_store()` lazily opens `CONFIG.storage_root / "bazarsetu.db"`; `_SYSTEM2_GPU1_LOCKS` switched from `Dict[int, Lock]` to `weakref.WeakKeyDictionary`; `_BACKGROUND_TASKS` keeps strong task references.
+- **System 3 Lazy Ref Refresh (`lines 285–295`):** `get_system3_engine()` updates `extractor.system2_engine` when `system2_engine` initializes later.
+- **Atomic Catalog Persistence (`lines 307–317`):** `_save_catalog_store()` writes temp file + `flush()` + `os.fsync()` + `replace()`.
 

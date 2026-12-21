@@ -1,11 +1,12 @@
 # Level 6.6 — API Server Part E: System 3 Voice & System 4 Fusion Routes (`api/server.py`, Lines 1290–1449)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 6.6 — API Server Part E: System 3 & System 4 Routes`
 - **Strict Prerequisites:** `L4.8` (`System3VoiceEngine`), `L5.4` (`fuse_product_modalities`), `L5.5` (`resolve_multimodal_record`), `L6.1`–`L6.5`
-- **Exact Source Scope:** `api/server.py` (**Lines 1290–1449**) — `POST /api/v1/system3/voice/{product_id}`, `POST /api/v1/system4/fuse/{product_id}`, `POST /api/v1/system4/resolve/{product_id}`.
+- **Exact Source Scope:** `api/server.py` Part E (`Lines 1621–1777` — System 3 voice & System 4 fuse/resolve routes)
 - **What You Will Own After This Level:**
   1. Trace the **cleanest concurrency pattern in the repo**: Phase 1 Groq I/O runs on `executor` (NO GPU 1 lock) → Phase 2 runs under `gpu1_lock` + `system2_executor` *only* when `Gemma4VoiceExtractor.is_llm_ready` is `True`!
   2. Trace exact HTTP error mappings (`400` traversal/bad ext, `504` ASR timeout, `503` ASR upstream error, `404` missing S2/S3/S4 files).
@@ -155,4 +156,9 @@ async def resolve_system4_conflicts(product_id: str, req: System4ResolveRequest)
    <details><summary>Reveal Answer</summary>HTTP `200 OK` with `body["status"] == "quality_rejected"` and `body["quality_code"] == "AUDIO_SILENT"`.</details>
 3. **Production Failure:** A caller forgets `files` and sends 1 valid `.wav` file with `step_labels=["name", "pricing"]`. What happens?
    <details><summary>Reveal Answer</summary>`step_labels[0]` (`"name"`) is attached to the clip; `"pricing"` is silently ignored because the loop only iterates over `files` (lines 1320–1334).</details>
+
+---
+### v3.1 Surgical Code Sync (`api/server.py`, Lines 1621–1777)
+- **Streaming Audio Upload Cap (`line 1653`):** `process_system3_voice` replaces unbounded `shutil.copyfileobj` with `_save_upload_limited(upload, tmp_path, MAX_AUDIO_UPLOAD_BYTES)` (returns HTTP `413` over 25 MB).
+- **Continuation:** System 5/6/Observability routes (`lines 1780–2074`) are documented in full in [L_6_6b_api_server_part_f_drafts_pricing_obs.md](L_6_6b_api_server_part_f_drafts_pricing_obs.md).
 

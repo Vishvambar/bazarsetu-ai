@@ -1,11 +1,12 @@
 # Level 2.6 — Stage G: Marketplace Grounding & Rendering (`pipeline/stage_g_rendering.py`)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 2.6 — Stage G: Marketplace Grounding & Rendering`
 - **Strict Prerequisites:** `L1.2` (`RenderingConfig`, `CONFIG`)
-- **Exact Source Scope:** `pipeline/stage_g_rendering.py` (**Lines 1–143**) — `RenderingResult` and `MarketplaceRenderingStage` (`__init__`, `_render_contact_shadow`, `render`).
+- **Exact Source Scope:** `pipeline/stage_g_rendering.py` (`Lines 1–148` — `RenderingResult`, `MarketplaceRenderingStage`)
 - **What You Will Own After This Level:**
   1. Trace **tight-crop → aspect-preserving scale → pure white 1200×1200 canvas → two-layer contact shadow → alpha compositing → 300×300 thumbnail**.
   2. Understand the standard Porter-Duff **"source-over" alpha compositing formula**: $C_{\text{out}} = C_{\text{fg}} \cdot \alpha + C_{\text{bg}} \cdot (1 - \alpha)$.
@@ -190,4 +191,36 @@ If you paste a product cutout onto a pure white square without a shadow, it look
    <details><summary>Reveal Answer</summary>`0.25`, NOT `0.50` or `0.75`, because the diffuse ellipse drawn second (`line 58`) completely overwrites the overlapping pixels of the core ellipse (`line 45`)!</details>
 3. **Production Failure:** A product has a `5px` halo of `alpha=1` segmentation noise around the outer border of a `1000×1000` smartphone photo. How does Stage G fail?
    <details><summary>Reveal Answer</summary>`cv2.findNonZero(alpha)` includes those `alpha=1` pixels in the tight bounding box, preventing proper zooming and leaving the real product small on the white canvas.</details>
+
+---
+### v3.1 Surgical Code Sync (`pipeline/stage_g_rendering.py`, Lines 42–108)
+
+```python
+# Lines 42-77 (FIX: separate core_map and diffuse_map blurs before summing)
+        core_map = np.zeros((h, w), dtype=np.float32)
+        diffuse_map = np.zeros((h, w), dtype=np.float32)
+        ...
+        ksize = self.cfg.shadow_blur_ksize
+        if ksize % 2 == 0:
+            ksize += 1
+        core_ksize = max(5, (ksize // 2) | 1)
+        blurred_diffuse = cv2.GaussianBlur(diffuse_map, (ksize, ksize), 0)
+        blurred_core = cv2.GaussianBlur(core_map, (core_ksize, core_ksize), 0)
+        combined = np.clip(blurred_diffuse + blurred_core, 0.0, 1.0)
+        return np.clip(combined * self.cfg.shadow_opacity, 0.0, 1.0)
+
+# Lines 86-107 (FIX: ignore alpha <= 16 speckle + INTER_CUBIC upscale)
+        alpha_fg = np.where(alpha > 16, 255, 0).astype(np.uint8)
+        pts = cv2.findNonZero(alpha_fg)
+        if pts is None:
+            pts = cv2.findNonZero(alpha)
+        ...
+        interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+        scaled_cutout = cv2.resize(tight_cutout, (nw, nh), interpolation=interp)
+```
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Contact shadow core ellipse (`0.50`) is no longer overwritten by the diffuse ellipse (`0.25`).
+- **FIXED:** Single `alpha=1` dust pixel at `(0,0)` no longer destroys tight object cropping.
+- **FIXED:** Upscaling small cutouts uses `INTER_CUBIC` instead of blurry `INTER_AREA`.
 

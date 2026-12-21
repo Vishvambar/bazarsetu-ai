@@ -5,7 +5,7 @@
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 5.3 — Contradiction Detector Part B: Clarification MCQs`
 - **Strict Prerequisites:** `L5.2` (`detect_contradictions`, `ContradictionRecord`, `FusedField`, `FusionMode`, `ProductMCQ`)
-- **Exact Source Scope:** `system4/contradiction_detector.py` (**Lines 206–303**) — `generate_clarification_mcqs`.
+- **Exact Source Scope:** `system4/contradiction_detector.py` Part B (`Lines 236–333` — `generate_clarification_mcqs`)
 - **What You Will Own After This Level:**
   1. Trace how unresolved contradictions convert directly into 2-option **tie-breaker MCQs** (`use_voice` vs `use_vision`, with `allow_custom_input=True`).
   2. Understand the **missing-critical-field** triggers (`seller_cost_inr`, `weight_or_quantity`/`dimensions`, and `primary_color` only when `fusion_mode == VOICE_ONLY`).
@@ -129,4 +129,15 @@ def generate_clarification_mcqs(fusion_mode, fields, contradictions) -> List[Pro
    <details><summary>Reveal Answer</summary>No—line 261 requires *both* `"weight_or_quantity" not in fields` AND `"dimensions" not in fields`.</details>
 3. **Production Failure:** A seller accidentally says `"1 kg"` for a `"250 g"` pickle jar. Which option does the UI pre-select?
    <details><summary>Reveal Answer</summary>`"use_voice"` (`"1 kg"`), because line 234 hardcodes `default_option_id="use_voice"` for every conflict type.</details>
+
+---
+### v3.1 Surgical Code Sync (`system4/contradiction_detector.py`, Line 271)
+
+```python
+# Line 271 (OCR label weight beats verbal estimate by default)
+                default_option_id="use_vision" if c.conflict_type == "quantity_weight" else "use_voice",
+```
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Printed net-weight label conflicts (`quantity_weight`) now default to `"use_vision"` rather than blindly preferring a spoken estimate.
 

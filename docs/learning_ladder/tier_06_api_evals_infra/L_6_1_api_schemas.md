@@ -1,11 +1,12 @@
 # Level 6.1 — API Wire Contracts & Schemas (`api/schemas.py`)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 6.1 — API Wire Contracts & Schemas (api/schemas.py)`
 - **Strict Prerequisites:** `L3.1` (`ProductIntelligenceOutput`, `ProductMCQ`), `L4.1` (`VoiceIntelligenceOutput`), `L5.1` (`MultimodalProductRecord`)
-- **Exact Source Scope:** `api/schemas.py` (**Lines 1–252**) — 2 enums (`JobStatus`, `System2JobState`) and 26 Pydantic v2 request/response models spanning System 1, Flutter BPP Bridge, ONDC Publishing, System 2, System 3, and System 4.
+- **Exact Source Scope:** `api/schemas.py` (`Lines 1–306` — API request/response contracts across Systems 1–6 + Observability)
 - **What You Will Own After This Level:**
   1. Explain why `api/schemas.py` lives at **Tier 6** (importing S2/S3/S4 schemas) rather than Tier 1 in strict topological order.
   2. Map every HTTP request/response model to its exact subsystem (System 1 async jobs, BPP mobile bridge, System 2 async + MCQ + dup search, System 3 voice, System 4 fusion).
@@ -161,4 +162,40 @@ class System4ResolveResponse(BaseModel): product_id: str; result: MultimodalProd
    <details><summary>Reveal Answer</summary>Integers from `1` to `20` inclusive (`default=5`, line 221).</details>
 3. **Production Failure:** A frontend developer expects `"COMPLETED"` when polling `/api/v1/system2/status/{pid}` because `/v1/jobs/{jid}` returns `"COMPLETED"`. What happens?
    <details><summary>Reveal Answer</summary>The polling loop never matches—`System2JobState.COMPLETED` is lowercase `"completed"` (line 161), unlike System 1's uppercase `JobStatus.COMPLETED`.</details>
+
+---
+### v3.1 Surgical Code Sync (`api/schemas.py`, Lines 32–38, 74–77, 147–159 & 264–303)
+
+```python
+# Lines 32-38 (honest optional segmentation metrics)
+class FidelityInfo(BaseModel):
+    delta_e00: float
+    boundary_f1: Optional[float] = None
+    mask_iou: Optional[float] = None
+    segmentation_evaluated: bool = False
+    metric_note: Optional[str] = None
+    verified: bool
+
+# Lines 74-77 (exact asset selection in multi-image bundles)
+class SellerApprovalRequest(BaseModel):
+    seller_approved: bool = Field(..., description="True for 'Sahi Hai', False for rejection")
+    asset_id: Optional[str] = Field(default=None, description="Exact asset_id to approve in a multi-image product")
+    feedback_note: Optional[str] = None
+
+# Lines 147-159 (price band invariant + honest local status)
+    @model_validator(mode="after")
+    def _check_price_band(self) -> "ArtisanListingPayload":
+        validate_price_band(self.floor_price, self.fair_price, self.premium_price)
+        return self
+
+class PublishResponse(BaseModel):
+    status: str = "LOCAL_LISTING_SAVED"
+    external_marketplace_status: str = "NOT_SUBMITTED"
+    ...
+```
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Inverted price bands (`floor > fair`) rejected at request validation (`422`).
+- **FIXED:** `PublishResponse` defaults honestly to `LOCAL_LISTING_SAVED` + `NOT_SUBMITTED`.
+- **ADDED:** `DraftBuildRequest`, `DraftEditRequest`, `DraftApproveRequest`, `DraftResponse`, `LocalListingSaveResponse`, `PricingCalculateRequest`, `PricingCalculateResponse`, `ObservabilityEventsResponse` (`lines 264–303`).
 

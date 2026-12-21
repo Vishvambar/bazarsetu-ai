@@ -1,11 +1,12 @@
 # Level 2.5 — Stage F: Deterministic Photographic Polish (`pipeline/stage_f_polish.py`)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 2.5 — Stage F: Deterministic Photographic Polish`
 - **Strict Prerequisites:** `L1.2` (`PolishConfig`, `CONFIG`)
-- **Exact Source Scope:** `pipeline/stage_f_polish.py` (**Lines 1–170**) — `PolishResult` and `PhotographicPolishStage` (`__init__`, `apply_auto_white_balance`, `apply_adaptive_gamma`, `apply_bilateral_denoise`, `apply_unsharp_mask`, `enforce_color_fidelity`, `process`).
+- **Exact Source Scope:** `pipeline/stage_f_polish.py` (`Lines 1–172` — `PolishResult`, `PhotographicPolishStage`)
 - **What You Will Own After This Level:**
   1. Explain all 5 deterministic, **non-generative** pixel steps (Shades-of-Gray white balance, adaptive gamma LUT, bilateral denoising, unsharp mask, CIELAB fidelity governor).
   2. Understand why white balance samples **background pixels (`mask == 0`)** instead of foreground pixels when correcting yellow indoor light.
@@ -213,4 +214,32 @@ When an artisan photographs a Paithani silk saree under a warm tungsten bulb at 
    <details><summary>Reveal Answer</summary>It **brightens** it (bug!): `gamma = log(128/255) / log(190/255) ≈ 2.34 → clipped to 1.25`. Then `inv_gamma = 1/1.25 = 0.8`. Raising `0.745 ** 0.8 = 0.790` (~201 > 190)!</details>
 3. **Production Failure:** Even with the gamma bug, why doesn't `stage_h_fidelity.py` fail every dark image?
    <details><summary>Reveal Answer</summary>Because `enforce_color_fidelity(..., max_delta=2.2)` caps the total pixel shift in Stage F and blends pixels back toward `original_bgr` whenever OpenCV-LAB drift exceeds `2.2`.</details>
+
+---
+### v3.1 Surgical Code Sync (`pipeline/stage_f_polish.py`, Lines 83–86 & 117–124)
+
+```python
+# Lines 83-86 (CRITICAL FIX: gamma exponent was 1.0/gamma, darkening dark inputs!)
+        # To map m -> target via (m/255)^gamma = (target/255), raise directly to gamma (NOT 1/gamma)
+        table = np.array([((i / 255.0) ** gamma) * 255 for i in np.arange(0, 256)]).astype("uint8")
+        corrected = cv2.LUT(image_bgr, table)
+        return corrected, gamma
+
+# Lines 117-124 (FIX: rescale OpenCV 8-bit L from 0..255 to 0..100)
+        lab_orig = cv2.cvtColor(orig_fg, cv2.COLOR_BGR2LAB).astype(np.float32)
+        lab_pol = cv2.cvtColor(pol_fg, cv2.COLOR_BGR2LAB).astype(np.float32)
+        diff = lab_orig - lab_pol
+        diff[:, :, 0] *= (100.0 / 255.0)
+        current_delta = float(np.mean(np.linalg.norm(diff, axis=2)))
+```
+
+#### Dual Dry-Run Verification (Fixed Behavior)
+| Case | Line(s) | Input | Exact Output / State | Why |
+|---|---|---|---|---|
+| **Happy (Dark)** | 77–86 | Gray `64` (`mean_lum=64`), `target=130` | `gamma=0.85`, LUT `64 -> ~78` (**brightened > 64**) | Old `1/gamma=1.176` wrongly darkened `64 -> 50`! |
+| **Edge (Empty FG)** | 113–115 | `mask` all zeros | Returns `polished_bgr` unchanged | Avoids empty `cv2.cvtColor` crash |
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Gamma inversion bug resolved (`eval/test_phase1_phase2_phase3.py::test_stage_f_gamma_and_stage_g_shadow_and_speckle`).
+- **FIXED:** OpenCV LAB `L` channel scaling mismatch (`0..255` vs `0..100`) resolved in `enforce_color_fidelity`.
 

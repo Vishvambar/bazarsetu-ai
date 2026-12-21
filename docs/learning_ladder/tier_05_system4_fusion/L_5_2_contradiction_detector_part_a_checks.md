@@ -1,11 +1,12 @@
 # Level 5.2 — Contradiction Detector Part A: Cross-Modal Conflict Checks (`system4/contradiction_detector.py`, Lines 1–205)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 5.2 — Contradiction Detector Part A: 4 Deterministic Checks`
 - **Strict Prerequisites:** `L3.1` (`ProductIntelligenceOutput`), `L4.1` (`VoiceIntelligenceOutput`), `L4.5` (`parse_weight_or_quantity`), `L5.1` (`ContradictionRecord`)
-- **Exact Source Scope:** `system4/contradiction_detector.py` (**Lines 1–205**) — `_VOICE_COLOR_TO_FAMILY`, `_MATERIAL_TO_FAMILY`, `_CRAFT_TYPE_GROUPS`, `_map_material_family`, `_infer_identity_group`, `detect_contradictions`.
+- **Exact Source Scope:** `system4/contradiction_detector.py` Part A (`Lines 1–235` — identity/color/material/weight conflict checks)
 - **What You Will Own After This Level:**
   1. Trace all **4 deterministic cross-modal conflict checks** (color family, material family, weight/quantity vs OCR snippets with `>15%` tolerance, category/identity group mismatch).
   2. Understand why **no LLM self-verification** is used here (predictable, auditable, zero hallucinated agreements, `< 1 ms` CPU latency).
@@ -161,4 +162,35 @@ def detect_contradictions(s2, s3) -> List[ContradictionRecord]:
    <details><summary>Reveal Answer</summary>No—`abs(500 - 550) / max(500, 1.0) = 0.10 <= 0.15`, within the 15% tolerance band.</details>
 3. **Production Failure:** A seller records `"This is pure silk"` while Vision says `"Pure Cotton"` (`material_family="Textile"`). Does `conflict_material_family` trigger?
    <details><summary>Reveal Answer</summary>No! Check #2 only compares broad `material_family` sets (`{"Textile"} & {"Textile"}`), missing high-stakes sub-material purity clashes like silk vs cotton or brass vs copper.</details>
+
+---
+### v3.1 Surgical Code Sync (`system4/contradiction_detector.py`, Lines 92–186 & 220–231)
+
+```python
+# Lines 92-107 (multi-group identity + sub-material conflict table)
+def _infer_identity_groups(text: str) -> Set[str]:
+    tokens = set(re.findall(r"[a-z]+", text.lower()))
+    return {group for group, kws in _CRAFT_TYPE_GROUPS.items() if tokens & kws}
+
+def _infer_identity_group(text: str) -> Optional[str]:
+    groups = sorted(_infer_identity_groups(text))
+    return groups[0] if groups else None
+
+_SUB_MATERIAL_CONFLICT_GROUPS = (
+    ({"copper"}, {"brass", "bronze", "silver", "steel"}),
+    ({"brass"}, {"copper", "silver", "steel"}),
+    ({"silk"}, {"cotton", "linen", "polyester", "viscose"}),
+    ({"cotton"}, {"silk", "wool"}),
+)
+
+# Lines 118-127 (case-normalized color family comparison)
+    vision_all_families = {vision_primary.strip().lower()} | {
+        c.standard_family.strip().lower() for c in s2.color_profile.secondary_colors
+    }
+```
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Multi-group set intersection (`not (v_groups & s_groups)`) stops `"Brass Kalash"` vs `"Brass Idol"` from firing a false `conflict_category_identity`.
+- **FIXED:** High-stakes sub-material pairs inside the same broad family (`copper` vs `brass`, `silk` vs `cotton`) now trigger `conflict_material_family` (`severity="high"`).
+- **FIXED:** Color family matching is case-normalized.
 

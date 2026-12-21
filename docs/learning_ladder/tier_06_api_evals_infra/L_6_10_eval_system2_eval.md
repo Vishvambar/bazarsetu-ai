@@ -1,11 +1,12 @@
 # Level 6.10 — System 2 Release Gate Evaluation Harness (`eval/system2_eval.py`)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 6.10 — System 2 12-Gate Evaluation Harness (eval/system2_eval.py)`
 - **Strict Prerequisites:** `L3.1` (`ProductIntelligenceOutput`)
-- **Exact Source Scope:** `eval/system2_eval.py` (**Lines 1–271**) — `RELEASE_GATES`, `load_golden_records`, `evaluate_pipeline`, `check_release_gates`, CLI `__main__`.
+- **Exact Source Scope:** `eval/system2_eval.py` (`Lines 1–293` — `RELEASE_GATES`, `load_golden_records`, `evaluate_pipeline`, `check_release_gates`)
 - **What You Will Own After This Level:**
   1. Explain all **12 quantitative release gates** (schema `100%`, domain `>=95%`, color/scale/composition `>=90%`, material/craft/seal recall `>=85%`, review trigger recall `>=75%`, review FP `<=20%`, **zero** seal hallucinations `==0`, `p95 <= 8500 ms`).
   2. Understand why **zero-hallucination certification seals** (`seal_hallucination_count == 0`) is treated as a hard legal/trust blocker.
@@ -100,4 +101,35 @@ Before shipping any prompt tweak or new Gemma 4 quant to real artisans, you run 
    <details><summary>Reveal Answer</summary>`1` (counted per product, line 188)—not `2`.</details>
 3. **Production Failure:** A team optimizes latency on `p50` down to `4s`, forgetting `p95`. What happens inside `check_release_gates` if 3 of 43 items take `11s`?
    <details><summary>Reveal Answer</summary>`p95_latency_ms` exceeds `8500.0 ms`, so `all_gates_passed` returns `False`.</details>
+
+---
+### v3.1 Surgical Code Sync (`eval/system2_eval.py`, Lines 219–278)
+
+```python
+# Lines 219-241 (zero-denominator honesty + label_coverage)
+        "review_trigger_recall_pct": (
+            round(100.0 * counts["review_triggered_hits"] / counts["review_expected"], 2)
+            if counts["review_expected"] > 0
+            else None
+        ),
+        "review_false_positive_pct": (
+            round(100.0 * counts["review_false_positives"] / counts["clear_expected"], 2)
+            if counts["clear_expected"] > 0
+            else None
+        ),
+        "seal_recall_pct": (
+            round(100.0 * counts["seal_hits"] / counts["seal_expected_total"], 2)
+            if counts["seal_expected_total"] > 0
+            else None
+        ),
+        "label_coverage": {
+            "total_samples": n,
+            "schema_valid_count": counts["schema_valid"],
+            "craft_labeled_count": counts["craft_total"],
+            "review_expected_count": counts["review_expected"],
+            "clear_expected_count": counts["clear_expected"],
+            "seal_expected_count": counts["seal_expected_total"],
+        },
+```
+- **FIXED:** `check_release_gates` treats `None` metrics as not-evaluated instead of failing with fake `0.0` or passing with fake `100.0`.
 

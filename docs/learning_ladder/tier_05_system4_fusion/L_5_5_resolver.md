@@ -1,11 +1,12 @@
 # Level 5.5 — System 4 Conflict Resolver & Audit Logger (`system4/resolver.py`)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 5.5 — System 4 Conflict Resolver & Audit Logger`
 - **Strict Prerequisites:** `L1.2` (`CONFIG`), `L1.4` (`resolve_within_base`), `L5.1` (`MultimodalProductRecord`, `ResolutionAuditEntry`), `L5.3` (`generate_clarification_mcqs`)
-- **Exact Source Scope:** `system4/resolver.py` (**Lines 1–109**) — `resolve_multimodal_record`.
+- **Exact Source Scope:** `system4/resolver.py` (`Lines 1–128` — `_ALLOWED_TARGET_FIELDS`, `resolve_multimodal_record`)
 - **What You Will Own After This Level:**
   1. Trace how seller answers (keyed by *either* `question_id` like `"resolve_conflict_material_family"` OR raw `target_field` like `"materials"`) update ONLY `system4_multimodal.json`.
   2. Understand why every resolved field gets `provenance=HUMAN_CONFIRMED`, `confidence=1.0`, and an immutable `ResolutionAuditEntry` snapshot.
@@ -145,4 +146,29 @@ def resolve_multimodal_record(product_id, answers: Dict[str, Any], storage_root=
    <details><summary>Reveal Answer</summary>Line 58–59 skips it (`isinstance(val, str) and not val.strip()`), leaving the conflict unresolved.</details>
 3. **Production Failure:** A mobile client mistakenly sends `"price": 500` instead of `"complete_seller_cost_inr": 500`. What happens?
    <details><summary>Reveal Answer</summary>It stores an unexpected `"price": 500` key in `record.fields`, while `"seller_cost_inr"` stays missing and `complete_seller_cost_inr` remains in `needs_seller_review`!</details>
+
+---
+### v3.1 Surgical Code Sync (`system4/resolver.py`, Lines 27–39, 75–76 & 123–125)
+
+```python
+# Lines 27-39
+_ALLOWED_TARGET_FIELDS = frozenset({
+    "product_name", "category", "domain_code", "primary_color", "materials",
+    "description_en", "certification_seals", "dimensions", "weight_or_quantity",
+    "production_time_days", "seller_cost_inr",
+})
+
+# Lines 75-76
+        if target_field not in _ALLOWED_TARGET_FIELDS:
+            raise ValueError(f"Unsupported resolution field: {target_field!r}")
+
+# Lines 123-125 (atomic write)
+    tmp_path = s4_path.with_name(f".system4_resolve_{product_id}.tmp")
+    tmp_path.write_text(record.model_dump_json(indent=2), encoding="utf-8")
+    tmp_path.replace(s4_path)
+```
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Arbitrary/typo keys (e.g., `"bogus_key"` or `"conflict_material_family"` instead of `"materials"`) now fail loudly with `ValueError`.
+- **FIXED:** Writes atomically via temp file + `replace()`.
 

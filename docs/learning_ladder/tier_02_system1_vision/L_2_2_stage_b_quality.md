@@ -1,11 +1,12 @@
 # Level 2.2 — Stage B: Actionable Quality Gate (`pipeline/stage_b_quality.py`)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 2.2 — Stage B: Actionable Quality Gate`
 - **Strict Prerequisites:** `L1.2` (`QualityGateConfig`, `CONFIG`)
-- **Exact Source Scope:** `pipeline/stage_b_quality.py` (**Lines 1–127**) — `QualityAssessmentResult`, `SELLER_MESSAGES`, `QualityGateStage` (`__init__`, `evaluate`, `evaluate_file`).
+- **Exact Source Scope:** `pipeline/stage_b_quality.py` (`Lines 1–128` — `QualityAssessmentResult`, `SELLER_MESSAGES`, `QualityGateStage`)
 - **What You Will Own After This Level:**
   1. Explain the math behind **Laplacian variance** blur detection, exposure/glare luminance metrics, and adaptive **Otsu thresholding** foreground framing checks.
   2. Trace the exact priority order of seller feedback codes (`BLURRY` → `TOO_DARK` → `TOO_BRIGHT` → `TOO_SMALL` → `CUT_OFF_FRAME` → `OK`).
@@ -242,4 +243,34 @@ class QualityGateStage:
    <details><summary>Reveal Answer</summary>`"BLURRY"` only, because line 90 checks sharpness first inside an `if / elif` chain.</details>
 3. **Production Failure:** A seller takes a photo on a clean white bedsheet occupying 40% white border around a dark pot. Why might Stage B reject it even when well-lit and sharp?
    <details><summary>Reveal Answer</summary>Line 47 counts `gray >= 250` pixels across the entire frame; bright bedsheets easily exceed `max_clipped_highlight_ratio = 0.15`, triggering `TOO_BRIGHT`.</details>
+
+---
+### v3.1 Surgical Code Sync (`pipeline/stage_b_quality.py`, Lines 84–127)
+
+```python
+# Lines 84-89
+            margin = max(1, int(self.cfg.min_edge_margin_px))
+            if bx <= margin: touching_edges_count += 1
+            if by <= margin: touching_edges_count += 1
+            if (w - (bx + bw)) <= margin: touching_edges_count += 1
+            if (h - (by + bh)) <= margin: touching_edges_count += 1
+            min_margin = min(bx, by, max(0, w - (bx + bw)), max(0, h - (by + bh)))
+
+# Lines 119-127
+    def evaluate_file(self, file_path: Path) -> QualityAssessmentResult:
+        img = cv2.imread(str(file_path))
+        if img is None:
+            return QualityAssessmentResult(
+                passed=False, feedback_code="READ_ERROR",
+                seller_message="Unable to read image.",
+                sharpness_variance=0.0, mean_luminance=0.0,
+                product_coverage_ratio=0.0, edge_margin_px=0
+            )
+        return self.evaluate(img)
+```
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Hardcoded `margin = 5` replaced by `self.cfg.min_edge_margin_px` (`line 84`).
+- **FIXED:** Unreadable image in `evaluate_file` now reports `feedback_code="READ_ERROR"` instead of misleading `"BLURRY"` (`line 123`).
+- **MINOR NOTE:** `"READ_ERROR"` is returned inline rather than listed in `SELLER_MESSAGES` dict (`lines 25–32`).
 

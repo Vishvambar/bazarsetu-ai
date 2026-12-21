@@ -1,11 +1,12 @@
 # Level 2.8 — System 1 Full Orchestrator (`pipeline/orchestrator.py`)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 2.8 — System 1 Full Orchestrator (Stages A–H)`
 - **Strict Prerequisites:** `L1.2` (`CONFIG`), `L1.3` (`DEVICE_MGR`), `L1.4`–`L1.5` (`ProductMasterManager`), `L2.1`–`L2.7` (all 7 stage modules)
-- **Exact Source Scope:** `pipeline/orchestrator.py` (**Lines 1–260**) — `PipelineExecutionResult` and `System1Pipeline` (`__init__`, `_init_gpu_workers`, `process_single`, `process_batch`).
+- **Exact Source Scope:** `pipeline/orchestrator.py` (`Lines 1–302` — `PipelineExecutionResult`, `System1Pipeline`)
 - **What You Will Own After This Level:**
   1. Trace an entire raw smartphone photograph from disk through **A → B → C/D → F → G → H → E** and back out as a `PipelineExecutionResult`.
   2. Understand why `System1Pipeline` defaults to `[self.cfg.models.gpu_primary]` (`cuda:0` only) so `cuda:1` stays free for System 2's Gemma 4 12B.
@@ -221,4 +222,34 @@ class System1Pipeline:
    <details><summary>Reveal Answer</summary>Alphabetical order by random `asset_id` UUID (line 259)—NOT `[front, side, back]`!</details>
 3. **Production Failure:** Disk space runs out right at line 171 (`cv2.imwrite(str(market_dest), ...)`). Does `process_single` raise an exception?
    <details><summary>Reveal Answer</summary>No! `cv2.imwrite` silently returns `False` instead of raising an `IOError`, so `process_single` falsely returns `status="COMPLETED"` pointing to a missing/corrupt WebP path.</details>
+
+---
+### v3.1 Surgical Code Sync (`pipeline/orchestrator.py`, Lines 50–302)
+
+```python
+# Lines 52-58 (honest defaults + optional segmentation metrics)
+    model_name: str = "unknown"
+    model_version: str = "unknown"
+    delta_e00: float = 0.0
+    boundary_f1: Optional[float] = None
+    mask_iou: Optional[float] = None
+    segmentation_evaluated: bool = False
+    metric_note: Optional[str] = None
+
+# Lines 172-196 (check every cv2.imwrite return value!)
+        wrote_ok = [
+            ("mask", cv2.imwrite(str(mask_dest), seg_res.mask)),
+            ("cutout", cv2.imwrite(str(cutout_dest), polish_res.polished_cutout)),
+            ("marketplace", cv2.imwrite(str(market_dest), render_res.marketplace_image, [cv2.IMWRITE_WEBP_QUALITY, 92])),
+            ("thumbnail", cv2.imwrite(str(thumb_dest), render_res.thumbnail_image, [cv2.IMWRITE_WEBP_QUALITY, 85])),
+        ]
+        failed_writes = [name for name, ok in wrote_ok if not ok]
+        if failed_writes:
+            return PipelineExecutionResult(..., status="FAILED", quality_code="WRITE_ERROR", ...)
+```
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Failed `cv2.imwrite` calls now return `status="FAILED"`, `quality_code="WRITE_ERROR"` instead of silently returning `COMPLETED`.
+- **FIXED:** `process_batch` (`lines 268–302`) uses UUID fallback for missing `product_id`, preserves input order (`ordered_results[idx]`), and isolates per-image exceptions cleanly.
+- **FIXED:** Propagates `mask_iou`, `segmentation_evaluated`, and `metric_note` through both `ProcessingAssetRecord` and `PipelineExecutionResult`.
 

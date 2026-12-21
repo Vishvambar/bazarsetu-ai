@@ -1,12 +1,12 @@
 # Level 6.8 — System 1 Benchmark Data & DOD Runner (`eval/prepare_benchmark.py`, `eval/benchmark_runner.py`)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 6.8 — System 1 Synthetic Benchmark & DOD Runner`
 - **Strict Prerequisites:** `L2.8` (`System1Pipeline`), `L6.7` (`eval/metrics.py`)
-- **Exact Source Scope:**
-  - `eval/prepare_benchmark.py` (**Lines 1–129**) — `create_synthetic_artisan_benchmark`
+- **Exact Source Scope:** `eval/prepare_benchmark.py` (`Lines 1–131`), `eval/benchmark_runner.py` (`Lines 1–197`)
   - `eval/benchmark_runner.py` (**Lines 1–138**) — `BenchmarkRunner` (`__init__`, `run_benchmark`)
 - **What You Will Own After This Level:**
   1. Trace all 5 synthetic artisan craft stress-test images (`pot`, `brass diya with glare`, `silk stole with tassels`, `woodbox`, `filigree earrings with hollow loop & beads`).
@@ -120,4 +120,18 @@ for img_path in image_files:
    <details><summary>Reveal Answer</summary>No—`np.random.randint(-4, 4)` is unseeded AND called separately for `img3` and `mask3`, so the mask doesn't even match its own image!</details>
 3. **Production Failure:** You wire `benchmark_runner.py` into GitHub Actions CI. The pipeline fails every DOD gate (`all_gates_passed: False`). Does the CI job turn red?
    <details><summary>Reveal Answer</summary>No—line 138 never calls `sys.exit(0 if report["all_gates_passed"] else 1)`, so Python exits `0` (green!).</details>
+
+---
+### v3.1 Surgical Code Sync (`eval/prepare_benchmark.py`, Lines 74–79 & `eval/benchmark_runner.py`, Lines 50–197)
+
+```python
+# prepare_benchmark.py Lines 74-79 (deterministic aligned silk tassels)
+    rng = np.random.default_rng(42)
+    for tx in range(260, 740, 8):
+        dx = int(rng.integers(-4, 5))
+        cv2.line(img3, (tx, 750), (tx + dx, 820), (100, 25, 140), 2)
+        cv2.line(mask3, (tx, 750), (tx + dx, 820), 255, 2)
+```
+- **FIXED (`benchmark_runner.py`):** Removed `ious.append(0.96)` completely. Tracks `attempted`, `completed`, `failed`, `scored_count`, `unscored_count`, `completion_rate`, `label_coverage`, `models_used`, `unscored_reasons`, and `p95` latencies.
+- **FIXED (`benchmark_runner.py`):** Missing/unreadable/incompatible masks record `"not evaluated: ..."` and `all_gates_passed` requires `attempted > 0 and failed == 0 and scored_count > 0`. Supports `--report_out` JSON export and exits `0` / `1`.
 

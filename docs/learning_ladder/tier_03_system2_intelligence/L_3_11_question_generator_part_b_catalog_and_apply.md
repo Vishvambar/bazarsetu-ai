@@ -1,11 +1,12 @@
 # Level 3.11 — Question Generator Part B: Catalog MCQs & Answer Applier (`system2/question_generator.py`, Lines 245–532)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 3.11 — Question Generator Part B: Catalog MCQs & Answer Applier`
 - **Strict Prerequisites:** `L3.10` (`question_generator.py` Part A)
-- **Exact Source Scope:** `system2/question_generator.py` (**Lines 245–532**) — `_build_product_specific_catalog_mcqs`, `generate_product_mcqs`, and `apply_mcq_answers`.
+- **Exact Source Scope:** `system2/question_generator.py` Part B (`Lines 253–545` — product-specific catalog MCQs & `apply_mcq_answers`)
 - **What You Will Own After This Level:**
   1. Trace all **8 product-specific catalog branches** (Food → Sarees → Footwear → Ethnic Wear → Fabrics → Diyas → Vessels → Decor) that gather non-visual Legal Metrology & ONDC specs.
   2. Understand how `generate_product_mcqs()` orders (`verify_prediction` first, `complete_catalog` second), deduplicates, and caps total questions at `max_questions=5`.
@@ -167,4 +168,30 @@ def apply_mcq_answers(output, answers: Dict[str, Any]):
    <details><summary>Reveal Answer</summary>`[]` (empty list). Line 519 filters out any string containing `"no certification"` or equal to `"none"`.</details>
 3. **Production Failure:** A seller submits `"verify_category": "Sarees - Cotton Saree"` (regular ASCII hyphen instead of em-dash). What happens to `ondc_taxonomy.subcategory`?
    <details><summary>Reveal Answer</summary>It stays unchanged with the old wrong subcategory, while `category` becomes the literal string `"Sarees - Cotton Saree"` (line 501).</details>
+
+---
+### v3.1 Surgical Code Sync (`system2/question_generator.py`, Lines 320–321 & 499–511)
+
+```python
+# Lines 320-321 (word-boundary check so "sandalwood" never triggers footwear sizes)
+    if any(re.search(rf"\b{k}\b", blob) for k in ("footwear", "chappal", "chappals", "sandal", "sandals")):
+
+# Lines 499-511 (accept em-dash OR ASCII hyphen + sync domain_code)
+        if qid == "verify_category":
+            text = str(val)
+            sep = "—" if "—" in text else (" - " if " - " in text else None)
+            if sep is not None:
+                cat_part, sub_part = [p.strip() for p in text.split(sep, 1)]
+                data["ondc_taxonomy"]["category"] = cat_part
+                data["ondc_taxonomy"]["subcategory"] = sub_part
+                from system2.taxonomy_grounder import CURATED_ONDC_LEAVES
+                for leaf in CURATED_ONDC_LEAVES:
+                    if leaf.category.lower() == cat_part.lower() or leaf.subcategory.lower() == sub_part.lower():
+                        data["ondc_taxonomy"]["domain_code"] = leaf.domain_code.value
+                        break
+```
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** `"Carved Sandalwood Box"` no longer triggers footwear size MCQs.
+- **FIXED:** `verify_category` handles `" - "` (ASCII hyphen) in addition to `"—"` and syncs `domain_code` from `CURATED_ONDC_LEAVES`.
 

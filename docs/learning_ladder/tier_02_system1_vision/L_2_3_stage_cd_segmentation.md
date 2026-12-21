@@ -1,11 +1,12 @@
 # Level 2.3 — Stages C & D: Aspect-Ratio-Safe Segmentation & Matting (`pipeline/stage_cd_segmentation.py`)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 2.3 — Stages C & D: BiRefNet-HR Segmentation & Alpha Matting`
 - **Strict Prerequisites:** `L1.2` (`CONFIG.models`), `L1.3` (`DEVICE_MGR`)
-- **Exact Source Scope:** `pipeline/stage_cd_segmentation.py` (**Lines 1–236**) — `SegmentationResult`, `letterbox_pad`, `unpad_mask`, and `BiRefNetSegmenter` (`__init__`, `_load_model`, `_warmup`, `segment`).
+- **Exact Source Scope:** `pipeline/stage_cd_segmentation.py` (`Lines 1–250` — `SegmentationResult`, `letterbox_pad`, `unpad_mask`, `BiRefNetSegmenter`)
 - **What You Will Own After This Level:**
   1. Explain **letterbox padding & exact unpadding** so tall sarees and wide trays never get squashed during neural network resizing.
   2. Trace the full PyTorch FP16 GPU inference pipeline (BGR→RGB, HWC→CHW, ImageNet norm, `torch.cuda.Event` timing, `autocast`, `sigmoid`, CPU transfer, BGRA cutout assembly).
@@ -253,4 +254,39 @@ class BiRefNetSegmenter:
    <details><summary>Reveal Answer</summary>`scale = min(896/1200, 896/600) = 0.7467`. `nw = 896`, `nh = 448`. `pad_left = 0`, `pad_top = (896 - 448) // 2 = 224`.</details>
 3. **Production Failure:** When running on a CPU machine where `self.model is None`, what does `SegmentationResult.model_name` say in the saved Product Master audit JSON?
    <details><summary>Reveal Answer</summary>It misleadingly reports `"BiRefNet-HR"` / `"epoch_244_fp16"` even though OpenCV GrabCut produced the mask! Audit logs should switch `model_name` to `"GrabCut-Fallback"`.</details>
+
+---
+### v3.1 Surgical Code Sync (`pipeline/stage_cd_segmentation.py`, Lines 108–129 & 196–226)
+
+```python
+# Lines 108-115 (fixed operator precedence)
+                elif cand.is_dir() and (
+                    any(cand.glob("*.safetensors"))
+                    or any(cand.glob("*.pth"))
+                    or any(cand.glob("*.bin"))
+                ):
+                    local_target = cand
+                    break
+
+# Lines 126-127 (honest model name)
+            self.model_name = "BiRefNet-HR" if local_target else "BiRefNet"
+            self.model_version = Path(repo_or_path).name if local_target else "ZhengPeng7/BiRefNet_fp16"
+
+# Lines 197-226 (border-aware Otsu + degenerate bbox guard + honest GrabCut provenance)
+            border_pixels = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+            center_roi = gray[int(h * 0.25):max(int(h * 0.25) + 1, int(h * 0.75)), int(w * 0.25):max(int(w * 0.25) + 1, int(w * 0.75))]
+            thresh_type = cv2.THRESH_BINARY_INV if float(np.median(border_pixels)) >= float(np.median(center_roi)) else cv2.THRESH_BINARY
+            ...
+            if bw < 2 or bh < 2 or (x == 0 and y == 0 and bw >= w and bh >= h):
+                x, y, bw, bh = max(1, int(w * 0.05)), max(1, int(h * 0.05)), max(2, int(w * 0.9)), max(2, int(h * 0.9))
+            ...
+            active_model_name = "GrabCut-Fallback"
+            active_model_version = "opencv_grabcut_v1"
+```
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Operator precedence bug on `cand.is_dir() and (...)` resolved (`line 108`).
+- **FIXED:** CPU fallback no longer masquerades as `BiRefNet-HR` / `epoch_244_fp16` — now emits `GrabCut-Fallback` / `opencv_grabcut_v1` (`lines 225–226`).
+- **FIXED:** Degenerate full-frame/tiny GrabCut rect guarded (`line 213`).
+- **NOTE:** `self.model_name` still initializes to `"BiRefNet-HR"` on line 74 before `_load_model()`, so callers should always read `SegmentationResult.model_name` (which uses `active_model_name`).
 

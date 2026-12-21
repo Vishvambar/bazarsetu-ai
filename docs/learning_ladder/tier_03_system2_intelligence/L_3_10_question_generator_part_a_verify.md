@@ -1,11 +1,12 @@
 # Level 3.10 — Question Generator Part A: Verification MCQs (`system2/question_generator.py`, Lines 1–244)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 3.10 — Question Generator Part A: Seller Verification MCQs`
 - **Strict Prerequisites:** `L3.1` (`ProductMCQ`, `QuestionOption`, `ProductIntelligenceOutput`), `L3.9` (`TaxonomyGroundingResult`)
-- **Exact Source Scope:** `system2/question_generator.py` (**Lines 1–244**) — `_MATERIAL_CHOICES_BY_FAMILY`, `_slug_option`, `_build_options_with_default`, `_build_verify_category_mcq`, `_build_verify_material_mcq`, `_build_verify_composition_mcq`, `_build_verify_seals_mcq`.
+- **Exact Source Scope:** `system2/question_generator.py` Part A (`Lines 1–252` — verification MCQs including seals preservation)
 - **What You Will Own After This Level:**
   1. Explain how `purpose="verify_prediction"` MCQs turn uncertain AI fields into **1-tap mobile confirmations** pre-selected with Gemma 4 / SigLIP's prediction (`default_option_id`).
   2. Trace the exact trigger rules for all 4 verification builders (category, material purity, single-vs-set composition, certification seals).
@@ -163,4 +164,22 @@ relevant = (
    <details><summary>Reveal Answer</summary>`None`—line 159 only emits the question for `MATCHED_SET` and `MULTIPACK`.</details>
 3. **Production Failure:** A bamboo basket (`material_family="Paper_Bamboo"`) triggers material verification (`confidence=0.60`). What options does the seller see?
    <details><summary>Reveal Answer</summary>The generic fallback `["Natural Handcrafted Material", "Blended / Composite Material"]` (plus the model's prediction as `opt_1`), because `"Paper_Bamboo"` is missing from `_MATERIAL_CHOICES_BY_FAMILY`.</details>
+
+---
+### v3.1 Surgical Code Sync (`system2/question_generator.py`, Lines 214–228)
+
+```python
+# Lines 214-228 (preserve detected seals outside base_opts, capped at 6 options)
+    detected = [s.strip() for s in seals.certification_seals if s and s.strip()]
+    detected_low = {s.lower() for s in detected}
+    merged_opts: List[str] = list(base_opts)
+    for seal_name in detected:
+        if seal_name.lower() not in {o.lower() for o in merged_opts} and len(merged_opts) < 6:
+            merged_opts.insert(max(0, len(merged_opts) - 1), seal_name)
+    ...
+        is_pred = seal_name.lower() in detected_low
+```
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Valid detected seals not listed in `base_opts` (e.g., `"Handloom Mark"` on an unexpected domain) are now inserted right before `"No Certification Seal"` (up to 6 total options) with case-insensitive matching.
 

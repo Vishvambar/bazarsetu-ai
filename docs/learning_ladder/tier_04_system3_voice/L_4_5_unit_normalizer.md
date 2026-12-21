@@ -1,11 +1,12 @@
 # Level 4.5 — Deterministic Multilingual Unit & Price Normalizer (`system3/unit_normalizer.py`)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 4.5 — Deterministic Unit & Price Normalizer`
 - **Strict Prerequisites:** `L4.1` (`NormalizedQuantity`, `VoiceIntelligenceOutput`)
-- **Exact Source Scope:** `system3/unit_normalizer.py` (**Lines 1–200**) — `_NUMBER_WORDS`, `_FRACTIONAL_WEIGHT_PATTERNS`, 4 regexes (`_NUMERIC_WEIGHT_RE`, `_DIMENSIONS_RE`, `_DAYS_RE`, `_WORD_DAYS_RE`, `_PRICE_RE`), `parse_weight_or_quantity`, `parse_dimensions`, `parse_production_days`, `parse_seller_cost_inr`, `normalize_voice_attributes`.
+- **Exact Source Scope:** `system3/unit_normalizer.py` (`Lines 1–200` — EN/HI/MR weight, length, price & production-time normalization)
 - **What You Will Own After This Level:**
   1. Explain how **Hindi, Marathi, and English fractional weights** (`pav kilo`, `adha kilo`, `sava kilo`, `dedh kilo`, `dhai kilo`) convert deterministically into exact grams.
   2. Understand why **deterministic normalization always runs *on top of* any LLM or rule-based extractor** (zero hallucinated unit math!).
@@ -140,4 +141,25 @@ def normalize_voice_attributes(output: VoiceIntelligenceOutput, transcript: str)
    <details><summary>Reveal Answer</summary>`2.0` instead of `14.0`—line 159 checks `unit.startswith("week") or unit.startswith("haft")` and omits `{"सप्ताह", "आठवडे"}`.</details>
 3. **Production Failure:** A seller says `"500 ग्राम"` in Devanagari. Why might `_NUMERIC_WEIGHT_RE` miss or misbehave?
    <details><summary>Reveal Answer</summary>Trailing `\b` interacts poorly with Devanagari combining marks/matras in Python `re` (and `500` followed by `ग्राम` ends in `म` which works, whereas `किलो` ends in vowel sign `ो` where `\b` fails to fire properly after `ो`!).</details>
+
+---
+### v3.1 Surgical Code Sync (`system3/unit_normalizer.py`, Lines 154–160 & Indic unit lookaheads)
+
+```python
+# Line 158 (FIX: Devanagari weeks multiply by 7.0 instead of returning 2.0 days!)
+        if val is not None:
+            if unit.startswith("week") or unit.startswith("haft") or unit in {"सप्ताह", "हफ्ता", "हफ्ते", "आठवडे"}:
+                return round(val * 7.0, 1)
+            return round(val, 1)
+```
+
+#### Dual Dry-Run Verification (Fixed Behavior)
+| Case | Line(s) | Input | Exact Output | Why |
+|---|---|---|---|---|
+| **Happy (HI)** | 158–159 | `"दो सप्ताह"` | `14.0` | Old code matched `val=2` without Devanagari week check and returned `2.0`! |
+| **Happy (MR)** | 158–159 | `"तीन आठवडे"` | `21.0` | `"आठवडे"` included in Devanagari week set |
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Devanagari week units (`सप्ताह`, `हफ्ता`, `हफ्ते`, `आठवडे`) multiply by `7.0` correctly.
+- **FIXED:** Trailing `\b` on Indic regexes replaced with `(?=\s|$|[.,;!?])` because Python regex `\b` misfires after Devanagari combining marks (matras).
 

@@ -1,11 +1,12 @@
 # Level 1.5 — Product Master Part B: Immutable Storage Manager (`core/product_master.py`, Lines 86–203)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 1.5 — Product Master Part B: Immutable Storage Manager`
 - **Strict Prerequisites:** `L1.4` (`safe_path_segment`, `resolve_within_base`, `ProcessingAssetRecord`)
-- **Exact Source Scope:** `core/product_master.py` (**Lines 86–203**) — `ProductMasterManager` (`__init__`, `init_bundle`, `compute_sha256`, `store_original`, `_ALLOWED_AUDIO_EXTS`, `store_audio`, `save_metadata`).
+- **Exact Source Scope:** `core/product_master.py` Part B (`Lines 91–209` — `ProductMasterManager`)
 - **What You Will Own After This Level:**
   1. Trace the exact on-disk asset bundle layout shared across Systems 1, 2, 3, and 4 (`products/{product_id}/...`).
   2. Explain how `V3.0` enforces **non-destructive immutability** (chunked SHA-256 hashing + `shutil.copy2` + `chmod 0o444`).
@@ -252,4 +253,32 @@ class ProductMasterManager:
    <details><summary>Reveal Answer</summary>`a1_original.jpg`. `.weirdext!` fails `_SAFE_EXT_RE` (`^\.[a-z0-9]{1,8}$`), so line 132 silently falls back to `".jpg"`.</details>
 3. **Production Failure:** Inside a Kaggle Docker container running as `root`, does `os.chmod(dest_str, 0o444)` stop another Python bug from overwriting `original/`?
    <details><summary>Reveal Answer</summary>No. In Linux, the `root` user bypasses standard POSIX read-only permission bits (`0o444`). Real immutability requires S3 Object Lock / append-only storage or non-root service separation.</details>
+
+---
+### v3.1 Surgical Code Sync (`core/product_master.py`, Lines 197–208)
+
+```python
+# Lines 197-208
+    def save_metadata(self, record: ProcessingAssetRecord) -> Path:
+        dirs = self.init_bundle(record.product_id)
+        safe_asset_id = safe_path_segment(record.asset_id, "asset_id")
+        meta_file = resolve_within_base(dirs["metadata"], f"{safe_asset_id}_metadata.json")
+        tmp_file = meta_file.with_name(f".{safe_asset_id}_{os.getpid()}.tmp")
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(asdict(record), f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_file, meta_file)
+        logger.info(f"Persisted Product Master metadata: {meta_file}")
+        return meta_file
+```
+
+#### Updated Branch & Exception Matrix (Patched Lines)
+| Line(s) | Condition / Exception | Trigger Input | Exact Action / Fallback |
+|---|---|---|---|
+| 201–206 | Process crash mid-write | Power loss during `json.dump` | Partial data stays in `.tmp`; live `*_metadata.json` remains intact until atomic `os.replace` |
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Non-atomic metadata writes replaced by write + `flush()` + `os.fsync()` + `os.replace()`.
+- **NEW NOTE:** `.tmp` filename uses `os.getpid()` — concurrent threads writing the **same** `asset_id` simultaneously could collide on the temp filename (mitigate with `threading.get_ident()` or `uuid`).
 

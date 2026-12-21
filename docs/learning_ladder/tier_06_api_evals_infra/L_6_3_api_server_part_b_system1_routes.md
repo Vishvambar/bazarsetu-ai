@@ -1,11 +1,12 @@
 # Level 6.3 — API Server Part B: Health & System 1 Endpoints (`api/server.py`, Lines 291–665)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 6.3 — API Server Part B: Health & System 1 Endpoints`
 - **Strict Prerequisites:** `L6.2` (`api/server.py` Part A)
-- **Exact Source Scope:** `api/server.py` (**Lines 291–665**) — `GET/HEAD /`, `GET /api/v1/bpp/health`, `GET /health`, `POST /v1/products/upload`, `POST /v1/products/upload-batch`, `GET /v1/jobs/{job_id}`, `POST /v1/jobs/{job_id}/refine`, `POST /v1/products/{product_id}/approve`, `POST /v1/products/process-sync` (alias `/api/v1/bpp/studio-image`).
+- **Exact Source Scope:** `api/server.py` Part B (`Lines 337–815` — `_run_pipeline_job`, health, async upload/batch, polling, SAM 2 refine, exact-asset `approve_product_listing`)
 - **What You Will Own After This Level:**
   1. Trace every System 1 REST route—async upload (HTTP 202), multi-angle batch, polling, SAM 2 tap refinement, `"Sahi Hai"` approval, and synchronous studio generation.
   2. Understand why `HEAD /` and `x-forwarded-proto` matter behind Cloudflare/ngrok tunnels and uptime monitors.
@@ -155,3 +156,12 @@ async def process_studio_image_sync(request: Request, file: UploadFile = File(..
    <details><summary>Reveal Answer</summary>Hardcoded `0.98` (line 542), regardless of actual mask overlap.</details>
 3. **Production Failure:** A product has 3 multi-angle photos uploaded. The seller approves via `/v1/products/{pid}/approve`. Which metadata file gets updated?
    <details><summary>Reveal Answer</summary>Whichever has the lexicographically largest random UUID `asset_id` (`sorted(meta_files)[-1]`, line 566)—NOT necessarily the hero or most recent angle!</details>
+
+---
+### v3.1 Surgical Code Sync (`api/server.py`, Lines 337–815)
+- **`_run_pipeline_job` (`lines 337–447`):** Removed hardcoded `mask_iou=0.96`; propagates `res.mask_iou`, `res.segmentation_evaluated`, `res.metric_note`; persists finished job and observability event to `DurableStore`.
+- **Upload Validation (`lines 488–615`):** `upload_product_image` & `upload_product_batch` validate `product_id` via `safe_path_segment` (`400`) and stream via `_save_upload_limited` (`413`).
+- **`get_job_status` (`lines 617–667`):** Falls back to `get_durable_store().get_job(job_id)` when missing from RAM (`JOBS_DB`), surviving server restarts.
+- **`refine_segmentation` (`lines 669–735`):** Removed hardcoded `mask_iou=0.98`; propagates real `fid_res` fields.
+- **`approve_product_listing` (`lines 737–815`):** Checks `meta_dir.exists()` **before** creating dirs (`404` leaves zero stray folders), supports exact `req.asset_id` (else newest `st_mtime`), writes atomically, and calls `DurableStore.record_approval`.
+

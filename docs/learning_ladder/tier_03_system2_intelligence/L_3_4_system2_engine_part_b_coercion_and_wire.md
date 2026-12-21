@@ -1,11 +1,12 @@
 # Level 3.4 — System 2 Engine Part B: Output Cleaning, Coercion & Wire Hydrator (`system2/engine.py`, Lines 176–469)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 3.4 — System 2 Engine Part B: Output Cleaning & Wire Hydrator`
 - **Strict Prerequisites:** `L3.3` (`system2/engine.py` Part A, compact prompt schema)
-- **Exact Source Scope:** `system2/engine.py` (**Lines 176–469**) — `_strip_thought_and_fences`, `_loads_relaxed_json`, `_coerce_domain`, `_coerce_enum`, `_coerce_color_family`, `_clamp_conf`, `normalize_wire_payload`, `extract_tool_or_json_payload`.
+- **Exact Source Scope:** `system2/engine.py` Part B (`Lines 190–509` — coercion helpers, `normalize_wire_payload`, `extract_tool_or_json_payload`)
 - **What You Will Own After This Level:**
   1. Trace every defensive repair layer that converts messy raw LLM text (thought tags, markdown fences, trailing commas, short alias keys, loose color/finish synonyms) into the strict `ProductIntelligenceOutput` schema.
   2. Understand why **hydrating compact wire JSON → full nested Pydantic JSON** in Python saves ~200+ output tokens per request.
@@ -226,4 +227,58 @@ def extract_tool_or_json_payload(response: Dict[str, Any]) -> Dict[str, Any]:
    <details><summary>Reveal Answer</summary>`['G', 'I', ' ', 'T', 'a', 'g']` — line 323 iterates over the string character-by-character because there is no `isinstance(..., str)` guard like `pat` has.</details>
 3. **Production Failure:** Gemma 4 emits a valid JSON response whose `domain` is `"ONDC:RET99"` (hallucinated) and `conf` is `"low"`. Does it pass Pydantic validation AND skip seller review?
    <details><summary>Reveal Answer</summary>Yes! `_coerce_domain` silently converts `"ONDC:RET99"` to `"ONDC:RET16"` and `_clamp_conf` converts `"low"` to `0.9`, leaving `needs_seller_review` empty.</details>
+
+---
+### v3.1 Surgical Code Sync (`system2/engine.py`, Lines 203–213, 250–257, 280–287, 344–372, 504–507)
+
+```python
+# Lines 203-213
+def _coerce_domain_checked(raw_val: Any) -> Tuple[str, bool]:
+    if raw_val is None or not str(raw_val).strip():
+        return ONDCDomainCode.HOME_DECOR.value, True
+    val = str(raw_val).strip().upper()
+    if val.startswith("RET"):
+        val = f"ONDC:{val}"
+    valid = {e.value for e in ONDCDomainCode}
+    if val in valid:
+        return val, False
+    return ONDCDomainCode.HOME_DECOR.value, True
+
+# Lines 250-257 (pessimistic default 0.0 + NaN guard)
+def _clamp_conf(raw_val: Any, default: float = 0.0) -> float:
+    try:
+        v = float(raw_val)
+    except (TypeError, ValueError):
+        v = default
+    if v != v:  # NaN guard
+        v = default
+    return max(0.0, min(1.0, v))
+
+# Lines 344-355 (bare-string seals/snippets guard)
+    raw_seals = raw.get("seals")
+    if isinstance(raw_seals, str):
+        raw_seals = [raw_seals]
+    elif not isinstance(raw_seals, list):
+        raw_seals = []
+    seals = [str(s).strip() for s in raw_seals if s and str(s).strip().lower() != "none"]
+
+# Lines 504-507 (verify parsed JSON root is a dict)
+    parsed = _loads_relaxed_json(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object from model, got {type(parsed).__name__}")
+    return parsed
+```
+
+#### Updated Branch & Exception Matrix
+| Line(s) | Condition / Exception | Trigger Input | Exact Action / Fallback |
+|---|---|---|---|
+| 205–213 | Unknown/empty domain | `"BAD_DOMAIN"` | Returns `("ONDC:RET16", True)` → flags `ondc_taxonomy.domain_code` in `needs_seller_review` |
+| 255–256 | `v != v` (NaN) | `float("nan")` | Clamps pessimistically to `0.0` |
+| 345–348 | `isinstance(raw_seals, str)` | `"Silk Mark"` | Wraps as `["Silk Mark"]` instead of iterating characters `['S','i','l','k',…]` |
+| 505–506 | Non-dict JSON root | `["list"]` | Raises `ValueError("Expected JSON object from model, got list")` |
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Bare-string `seals` character-splitting bug eliminated.
+- **FIXED:** Invalid domains and malformed `conf` no longer silently receive confident `0.9` defaults.
+- **MINOR NOTE:** Line 285 (`float(raw["conf"])`) does not flag `raw_conf_bad` when `raw["conf"]` is `NaN`, though `_clamp_conf` still safely clamps it to `0.0`.
 

@@ -1,11 +1,12 @@
 # Level 6.5 — API Server Part D: System 2 Async Pipeline & GPU 1 Serialization (`api/server.py`, Lines 889–1289)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 6.5 — API Server Part D: System 2 Pipeline & GPU 1 Serialization`
 - **Strict Prerequisites:** `L3.1`–`L3.11` (all System 2 modules), `L6.1`–`L6.4`
-- **Exact Source Scope:** `api/server.py` (**Lines 889–1289**) — `_safe_product_subpath`, `_resolve_system2_views`, `_execute_system2_pipeline`, `_schedule_system2_background`, `_maybe_auto_trigger_system2`, `POST /api/v1/system2/analyze`, `GET /api/v1/system2/status/{product_id}`, `POST /api/v1/system2/verify/{product_id}`, `POST /api/v1/system2/search-duplicates`.
+- **Exact Source Scope:** `api/server.py` Part D (`Lines 1207–1619` — System 2 helpers, GPU 1 serialized pipeline, analyze/status/verify/duplicate-search routes)
 - **What You Will Own After This Level:**
   1. Trace **dual-GPU async orchestration**: GPU 1 (`Gemma 4` + optional escalation) serialized behind `gpu1_lock` + `system2_executor`, immediately followed by GPU 0 (`SigLIP` grounding + duplicate search + MCQ generation) on `executor`!
   2. Understand **cross-thread coroutine scheduling** (`asyncio.run_coroutine_threadsafe`) when System 1's background thread auto-triggers System 2.
@@ -142,4 +143,9 @@ def _resolve_system2_views(product_id: str, explicit_views: Optional[Dict[str, s
    <details><summary>Reveal Answer</summary>No—line 1149 checks `and not req.force`, so `force=True` schedules a fresh run even while one is processing.</details>
 3. **Production Failure:** A caller posts `/api/v1/system2/analyze` with `product_id="../evil"`. What HTTP status code do they get?
    <details><summary>Reveal Answer</summary>`202 Accepted`! Path validation only runs later inside the background task (`_safe_product_subpath`), where the job quietly flips to `status="failed"`.</details>
+
+---
+### v3.1 Surgical Code Sync (`api/server.py`, Lines 1207–1619)
+- **Strong Task Refs (`lines 1419–1428`):** `_schedule_system2_background` stores `asyncio.create_task(...)` handles in `_BACKGROUND_TASKS` with `add_done_callback(_BACKGROUND_TASKS.discard)` so tasks are never garbage-collected mid-flight.
+- **Path Containment (`lines 1463–1471` & `1573–1575`):** `analyze_product_system2` validates `req.product_id` via `safe_path_segment` and validates every path in `req.views` via `_assert_within_storage_root`; `search_visual_duplicates` validates `req.image_path` via `_assert_within_storage_root` (`400`).
 

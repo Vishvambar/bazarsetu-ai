@@ -1,11 +1,12 @@
 # Level 2.7 — Stage H: Automated Fidelity Verification (`pipeline/stage_h_fidelity.py`)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 2.7 — Stage H: Automated Fidelity Verification`
 - **Strict Prerequisites:** `L1.2` (`VerificationConfig`, `CONFIG`)
-- **Exact Source Scope:** `pipeline/stage_h_fidelity.py` (**Lines 1–132**) — `FidelityVerificationResult`, `compute_delta_e00`, `compute_boundary_f1`, and `FidelityVerificationStage` (`__init__`, `verify`).
+- **Exact Source Scope:** `pipeline/stage_h_fidelity.py` (`Lines 1–169` — `FidelityVerificationResult`, `compute_delta_e00`, `compute_boundary_f1`, `FidelityVerificationStage`)
 - **What You Will Own After This Level:**
   1. Explain **CIEDE2000 ($\Delta E_{00}$)** perceptual color difference and **morphological Boundary F1** mathematically.
   2. Trace every acceptance gate checked before approving a processed image for seller preview (`delta_e00 < 3.0`, `boundary_f1 >= 0.92`, `mask_iou >= 0.94`).
@@ -195,4 +196,42 @@ class FidelityVerificationStage:
    <details><summary>Reveal Answer</summary>Nothing—it computes `edge_pixels` via Canny, checks only `total_pixels == 0`, and unconditionally returns `0.95`.</details>
 3. **Production Failure:** Why can computing `deltaE_ciede2000` over every foreground pixel of a `4000×3000` smartphone photo blow up System 1's `< 3.5s` turnaround budget?
    <details><summary>Reveal Answer</summary>`skimage`'s `rgb2lab` and `deltaE_ciede2000` run in `float64` on CPU over potentially millions of pixels—taking seconds of wall time and hundreds of MB of RAM when random/strided subsampling gives nearly identical mean $\Delta E_{00}$ in milliseconds.</details>
+
+---
+### v3.1 Surgical Code Sync (`pipeline/stage_h_fidelity.py`, Lines 18–169)
+
+```python
+# Lines 47-57 (CRITICAL FIX: never fabricate 0.95/0.96!)
+def compute_boundary_f1(
+    mask_pred: np.ndarray,
+    mask_ref: Optional[np.ndarray] = None,
+    tolerance_px: int = 4,
+) -> Optional[float]:
+    if mask_ref is None or mask_pred.shape != mask_ref.shape:
+        return None
+...
+# Line 72 (circular tolerance kernel)
+    k_tol = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * tolerance_px + 1, 2 * tolerance_px + 1))
+
+# Lines 112-120 (safe BGR->RGB + bounded CPU subsample)
+        orig_fg_rgb = original_bgr[fg_indices][:, ::-1]
+        polished_fg_rgb = polished_bgr[fg_indices][:, ::-1]
+        if orig_fg_rgb.shape[0] > 50000:
+            step = max(1, orig_fg_rgb.shape[0] // 50000)
+            orig_fg_rgb = orig_fg_rgb[::step]
+            polished_fg_rgb = polished_fg_rgb[::step]
+```
+
+#### Updated Branch & Exception Matrix
+| Line(s) | Condition | Trigger | Exact Action |
+|---|---|---|---|
+| 101–110 | `len(fg_indices[0]) < 100` | Empty/tiny mask | `verified=False, delta_e00=999.0, boundary_f1=None, mask_iou=None, segmentation_evaluated=False` |
+| 129–130 | `ground_truth_mask is None` | Runtime inference (no human mask) | `metric_note="not evaluated: no reference mask provided"`, segmentation gates skipped |
+| 131–135 | Shape mismatch | Wrong-size ref mask | `metric_note="not evaluated: incompatible reference mask shape ..."`, `boundary_f1=None, mask_iou=None` |
+| 136–141 | Valid mask pair | Matching shape | Computes real `boundary_f1` & `mask_iou`, sets `seg_evaluated=True` |
+| 146–156 | Threshold checks | `delta_e >= max` or (when evaluated) F1/IoU low | Appends exact failure reason and sets `passed=False` |
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Fabricated `0.95` / `0.96` stubs completely eliminated.
+- **FIXED:** `cv2.cvtColor` on 1D pixel slice replaced with safe `[:, ::-1]` reversal + 50k strided subsampling + OpenCV LAB `L` rescaling (`100/255`).
 

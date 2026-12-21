@@ -1,11 +1,12 @@
 # Level 1.4 — Product Master Part A: Path Security & Audit Records (`core/product_master.py`, Lines 1–85)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 1.4 — Product Master Part A: Path Security & Audit Records`
 - **Strict Prerequisites:** `L1.1` (Python stdlib, security/env fundamentals)
-- **Exact Source Scope:** `core/product_master.py` (**Lines 1–85**) — regexes & allowlist map (`_SAFE_SEGMENT_RE`, `_SAFE_EXT_RE`, `_SAFE_CHAR_MAP`), path traversal sanitizers (`safe_path_segment`, `resolve_within_base`), and 3 audit dataclasses (`QualityMetricsRecord`, `FidelityMetricsRecord`, `ProcessingAssetRecord`).
+- **Exact Source Scope:** `core/product_master.py` Part A (`Lines 1–90` — `safe_path_segment`, `resolve_within_base`, `QualityMetricsRecord`, `FidelityMetricsRecord`, `ProcessingAssetRecord`)
 - **What You Will Own After This Level:**
   1. Defend against **Path Traversal (`CWE-22`)** attacks and symlink escapes using allowlist validation + canonical containment checks (`realpath` + `normpath` + `startswith(base + os.sep)`).
   2. Understand why `_SAFE_CHAR_MAP` reconstruction exists (static-analysis / CodeQL taint sanitization).
@@ -219,4 +220,48 @@ class ProcessingAssetRecord:
    <details><summary>Reveal Answer</summary>`safe_path_segment("..")` raises `ValueError: Unsafe path_segment[1]: '..'` at line 38 before `os.path.join` is ever reached.</details>
 3. **Production Failure:** A mobile client accidentally sends a `product_id` of `"diya" * 100` (400 chars). Does `safe_path_segment` stop it, and what fails instead?
    <details><summary>Reveal Answer</summary>No—there is no length cap, so it passes validation and later triggers `OSError: File name too long` during `mkdir()` (Linux `NAME_MAX` is 255 bytes), returning an unhandled HTTP 500 instead of a clean HTTP 400.</details>
+
+---
+### v3.1 Surgical Code Sync (`core/product_master.py`, Lines 25–74)
+
+```python
+# Lines 25-41
+def safe_path_segment(value: str, label: str = "identifier") -> str:
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 128
+        or cleaned in (".", "..")
+        or cleaned.startswith(".")
+        or "/" in cleaned
+        or "\" in cleaned
+        or "\x00" in cleaned
+        or not _SAFE_SEGMENT_RE.fullmatch(cleaned)
+    ):
+        raise ValueError(f"Unsafe {label}: {value!r}")
+    return "".join(_SAFE_CHAR_MAP[ch] for ch in cleaned)
+
+# Lines 65-73
+@dataclass
+class FidelityMetricsRecord:
+    delta_e00: float
+    boundary_f1: Optional[float]
+    mask_iou: Optional[float]
+    verified: bool
+    segmentation_evaluated: bool = False
+    metric_note: Optional[str] = None
+    record_schema_version: str = "v3.1"
+```
+
+#### Updated Branch & Exception Matrix (Patched Lines)
+| Line(s) | Condition / Exception | Trigger Input | Exact Action / Fallback |
+|---|---|---|---|
+| 32 | `len(cleaned) > 128` | 200-char `product_id` | Raises `ValueError("Unsafe product_id: ...")` |
+| 34 | `cleaned.startswith(".")` | `".env"`, `".hidden"` | Raises `ValueError` (blocks dotfiles) |
+| 68–73 | Missing ref mask record | `boundary_f1=None, mask_iou=None` | Persists `segmentation_evaluated=False`, `record_schema_version="v3.1"` |
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Dotfile names like `.env` and overly long path segments (`> 128` chars) are now blocked in `safe_path_segment`.
+- **FIXED:** `FidelityMetricsRecord` no longer forces fake floats when ground-truth masks are absent.
+- **STILL PRESENT:** `safe_path_segment` permits single trailing dots (e.g., `foo.`) on platforms where Windows strips them.
 

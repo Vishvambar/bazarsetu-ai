@@ -81,29 +81,49 @@ This automatically starts the FastAPI server and launches a free Cloudflare tunn
 
 ## 4. Directory Structure
 
-```
+```text
 V3.0/
-├── config.py                 # Configuration parameters, thresholds, and paths
-├── core/
-│   ├── device.py             # Dual Tesla T4 stream manager and FP16 enforcement
-│   └── product_master.py     # Product Master directory layout, immutability, audit JSON
-├── pipeline/
-│   ├── stage_a_ingestion.py  # Stage A: File validation, hashing, raw storage
-│   ├── stage_b_quality.py    # Stage B: Laplacian blur, exposure, framing QA gate
-│   ├── stage_cd_segmentation.py # Stage C & D: BiRefNet-HR aspect-ratio-safe segmentation
-│   ├── stage_d_sam2.py       # Stage D: SAM 2 single-tap interactive refinement fallback
-│   ├── stage_f_polish.py     # Stage F: Deterministic polish & Delta E00 governor
-│   ├── stage_g_rendering.py  # Stage G: 1200x1200 white canvas + mathematical contact shadow
-│   ├── stage_h_fidelity.py   # Stage H: Automated Delta E00 & boundary verification gate
-│   └── orchestrator.py       # Full Stage A-H coordinator with dual-GPU batch execution
-├── eval/
-│   ├── metrics.py            # IoU, Boundary F1, and CIEDE2000 implementations
-│   └── benchmark_runner.py   # Runs held-out benchmark suite and produces DOD pass/fail table
-├── kaggle/
-│   ├── setup_kaggle.sh       # Environment initialization for Kaggle Dual T4
-│   └── run_kaggle.py         # Kaggle entrypoint for batch image processing
-├── requirements.txt
-├── System1_DOD.txt
-└── V3_plan.txt
+├── README.md                          # Project overview & Kaggle quickstart
+├── config.py                          # Shared thresholds, device, and storage paths
+├── requirements.txt                   # Python dependencies
+├── api/                               # FastAPI server & Pydantic contracts
+│   ├── schemas.py                     # Request/response schemas across Systems 1–6
+│   └── server.py                      # Unified REST API, auth/scoping, locks, persistence
+├── core/                              # Shared infrastructure
+│   ├── device.py                      # Dual Tesla T4 stream manager & FP16 helpers
+│   ├── product_master.py              # Immutable asset bundle layout & audit JSON
+│   └── store.py                       # SQLite WAL durable store (jobs, drafts, listings, events)
+├── pipeline/                          # System 1 — Product Image Intelligence (Stages A–H)
+│   ├── stage_a_ingestion.py           # File validation, hashing, raw storage
+│   ├── stage_b_quality.py             # Sharpness, exposure, framing QA gate
+│   ├── stage_cd_segmentation.py       # BiRefNet-HR matting + honest GrabCut fallback
+│   ├── stage_d_sam2.py                # SAM 2 single-tap interactive refinement
+│   ├── stage_f_polish.py              # White balance, gamma, denoise, ΔE₀₀ governor
+│   ├── stage_g_rendering.py           # 1200×1200 canvas + contact shadow rendering
+│   ├── stage_h_fidelity.py            # Runtime ΔE₀₀ & reference-gated IoU/Boundary F1
+│   └── orchestrator.py                # End-to-end Stage A–H coordinator
+├── system2/                           # System 2 — Visual Catalog Intelligence (Gemma 4 + SigLIP)
+├── system3/                           # System 3 — Voice Intelligence (ASR, quality gate, Indic units)
+├── system4/                           # System 4 — Multimodal Fusion, conflicts & audit resolver
+├── system5/                           # System 5 — Editable catalogue drafts & approval gate
+├── system6/                           # System 6 — Deterministic cost, floor & margin pricing
+├── eval/                              # Benchmarks, manifests & automated test suite
+│   ├── manifests/                     # Separate segmentation, visual-attribute & voice WER manifests
+│   ├── benchmark_runner.py            # System 1 DOD runner (honest coverage/failure reporting)
+│   ├── system2_eval.py                # System 2 attribute & release-gate evaluator
+│   ├── metrics.py                     # IoU, Boundary F1, ΔE₀₀ implementations
+│   └── test_*.py                      # Offline unit, security, concurrency & E2E tests
+├── kaggle/                            # Kaggle Dual-T4 setup, batch & tunnel scripts
+│   ├── setup_kaggle.sh
+│   ├── run_kaggle.py
+│   └── start_api_tunnel.py
+├── docs/                              # Organized documentation
+│   ├── README.md                      # Documentation index
+│   ├── specs/                         # Blueprint v1, API contract, System 1 DOD, V3 plan
+│   ├── blueprint_execution/           # Implementation status matrix & Kaggle runbook
+│   └── learning_ladder/               # Bottom-up codebase study guide (Tiers 1–6)
+├── dataset/                           # Curated product attribute dataset & manifest
+├── storage/                           # Runtime asset storage (ignored/private by default)
+└── archive/                           # Archived bundle snapshots (V3_kaggle_bundle.zip)
 ```
 

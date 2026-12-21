@@ -1,11 +1,12 @@
 # Level 2.1 — Stage A: Image Ingestion & Validation (`pipeline/stage_a_ingestion.py`)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 2.1 — Stage A: Image Ingestion & Validation`
 - **Strict Prerequisites:** `L1.4` (`safe_path_segment`, `resolve_within_base`), `L1.5` (`ProductMasterManager.store_original`)
-- **Exact Source Scope:** `pipeline/stage_a_ingestion.py` (**Lines 1–99**) — constants (`ALLOWED_EXTENSIONS`, `MIN_FILE_SIZE_BYTES`, `MAX_FILE_SIZE_BYTES`, `MIN_DIMENSION`), `IngestionResult`, and `IngestionStage` (`__init__`, `process`).
+- **Exact Source Scope:** `pipeline/stage_a_ingestion.py` (`Lines 1–109` — `ALLOWED_EXTENSIONS`, `MIN_FILE_SIZE_BYTES`, `MAX_FILE_SIZE_BYTES`, `MIN_DIMENSION`, `IngestionResult`, `IngestionStage`)
 - **What You Will Own After This Level:**
   1. Trace every gatekeeping validation applied to raw smartphone photos *before* any OpenCV or GPU code touches them.
   2. Understand why PIL lazy header inspection (`Image.open`) is safe and fast compared to eager full-image decoding.
@@ -219,4 +220,33 @@ class IngestionStage:
    <details><summary>Reveal Answer</summary>The 5 KB WebP passes (≥ 2 KB). The 1 KB WebP fails Gate 3 with the stale message `"File size 1.0 KB outside limits (20KB - 30MB)"`.</details>
 3. **Production Failure:** A seller uploads a JPEG that has a valid header (`3000×2000`) but got truncated halfway over a flaky 3G connection. Does Stage A catch it?
    <details><summary>Reveal Answer</summary>No—`Image.open()` only parses the header metadata without decoding the pixel stream. The truncated file gets archived in `original/` and only fails later when `cv2.imread` or decoding runs.</details>
+
+---
+### v3.1 Surgical Code Sync (`pipeline/stage_a_ingestion.py`, Lines 50–97)
+
+```python
+# Lines 52-57
+                error_message=f"Unsupported format '{ext}'. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}"
+# Lines 64-67
+                error_message=(
+                    f"File size {file_size / 1024:.1f} KB outside limits "
+                    f"({MIN_FILE_SIZE_BYTES // 1024}KB - {MAX_FILE_SIZE_BYTES // (1024 * 1024)}MB)"
+                )
+# Lines 89-96
+        try:
+            dest_path, file_hash = self.master_manager.store_original(product_id, source_path, asset_id)
+        except ValueError as e:
+            return IngestionResult(
+                asset_id=asset_id, product_id=product_id, original_path=source_path,
+                original_hash="", width=w, height=h, format=img_format, valid=False,
+                error_message=str(e)
+            )
+```
+
+#### Updated Branch & Exception Matrix (Patched Lines)
+| Line(s) | Condition / Exception | Trigger Input | Exact Action / Fallback |
+|---|---|---|---|
+| 55 | Unsupported extension | `photo.bmp` | Deterministic sorted list in message (`valid=False`) |
+| 60–68 | File size out of bounds | `1 KB` or `40 MB` | Dynamic message from `MIN_FILE_SIZE_BYTES` / `MAX_FILE_SIZE_BYTES` |
+| 91–96 | `ValueError` from `store_original` | Unsafe `product_id` (`"../evil"`) | Returns `IngestionResult(valid=False, error_message=str(e))` instead of crashing caller |
 

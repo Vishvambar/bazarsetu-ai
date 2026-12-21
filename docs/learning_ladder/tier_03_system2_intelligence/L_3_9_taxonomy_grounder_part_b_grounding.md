@@ -1,11 +1,12 @@
 # Level 3.9 — Taxonomy Grounder Part B: Two-Stage Grounding Engine (`system2/taxonomy_grounder.py`, Lines 282–485)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 3.9 — Taxonomy Grounder Part B: Two-Stage Grounding Engine`
 - **Strict Prerequisites:** `L3.8` (`CURATED_ONDC_LEAVES`, keyword tuples, result dataclasses)
-- **Exact Source Scope:** `system2/taxonomy_grounder.py` (**Lines 282–485**) — `TaxonomyGrounder` (`__init__`, `precompute_text_priors`, `add_seller_exemplar`, `compute_stage1_priors`, `_find_best_dictionary_leaf`, `ground`).
+- **Exact Source Scope:** `system2/taxonomy_grounder.py` Part B (`Lines 289–492` — `TaxonomyGrounder` priors, dictionary match & `ground()`)
 - **What You Will Own After This Level:**
   1. Trace **Stage 1** (SigLIP zero-shot text priors + `70/30` blended verified seller image exemplars) and **Stage 2** (weighted lexical scoring + domain consistency guard + confidence penalty + seller-review flagging).
   2. Understand how **confidence calibration** (`min(base_conf, 0.72)` and `min(grounded_conf, 0.70)`) forces uncertain items into `audit_telemetry.needs_seller_review`.
@@ -230,4 +231,29 @@ Part B is the **two-person verification desk** right after Gemma 4 finishes look
    <details><summary>Reveal Answer</summary>`grounded_conf = 0.74 < 0.75`, so `"ondc_taxonomy.category"` is appended to `needs_seller_review` and `review_flagged_by_grounder=True`.</details>
 3. **Production Failure:** A developer adds 500 verified seller exemplars using `add_seller_exemplar()`, then restarts the Kaggle API server. How many remain?
    <details><summary>Reveal Answer</summary>Zero—`_seller_exemplars` is an in-memory Python dictionary with no disk persistence.</details>
+
+---
+### v3.1 Surgical Code Sync (`system2/taxonomy_grounder.py`, Lines 376–379 & 438–455)
+
+```python
+# Line 377 (CRITICAL FIX: word-boundary alias match so "sandal" != "sandalwood")
+            for alias in leaf.aliases:
+                if re.search(rf"\b{re.escape(alias)}\b", haystack):
+                    score += 3.0
+
+# Lines 440-452 (word-token keyword checks + re-select leaf in resolved_domain)
+        blob_tokens = set(re.findall(r"[a-z]+", blob))
+        if blob_tokens & set(_FOOD_KEYWORDS):
+            if resolved_domain != ONDCDomainCode.GROCERY:
+                domain_consistent = False
+                resolved_domain = ONDCDomainCode.GROCERY
+        elif blob_tokens & set(_TEXTILE_KEYWORDS):
+            if resolved_domain != ONDCDomainCode.FASHION:
+                domain_consistent = False
+                resolved_domain = ONDCDomainCode.FASHION
+```
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** Both keyword checks **and** dictionary alias matching now enforce word boundaries — verified by `test_system2_hardening_seals_domain_and_word_boundaries` (`"Carved Sandalwood Box"` stays `ONDC:RET16`).
+- **FIXED:** When domain override fires, a leaf belonging to `resolved_domain` is re-selected so `(domain_code, category)` stay consistent.
 

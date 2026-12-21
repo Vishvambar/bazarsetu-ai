@@ -1,11 +1,12 @@
 # Level 5.4 — System 4 Multimodal Fuser (`system4/fuser.py`)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 5.4 — System 4 Multimodal Fuser (system4/fuser.py)`
 - **Strict Prerequisites:** `L1.2` (`CONFIG`), `L1.4` (`resolve_within_base`), `L3.1`, `L4.1`, `L5.1`–`L5.3`
-- **Exact Source Scope:** `system4/fuser.py` (**Lines 1–260**) — `_load_system2`, `_load_system3`, `_load_existing_system4`, `fuse_product_modalities`.
+- **Exact Source Scope:** `system4/fuser.py` (`Lines 1–267` — `fuse_product_modalities`)
 - **What You Will Own After This Level:**
   1. Trace **all 3 fusion modes** (`full_multimodal`, `vision_only`, `voice_only`) and the fail-loud `FileNotFoundError` when neither modality exists.
   2. Understand the **precedence matrix** (which modality wins `product_name`, `primary_color`, `materials`, `dimensions`, `weight`, `price`, `seals`).
@@ -155,4 +156,32 @@ def _load_existing_system4(meta_dir: Path) -> Optional[MultimodalProductRecord]:
    <details><summary>Reveal Answer</summary>`"Tambat Kalash"` (`SELLER_VOICE`, confidence `0.85`), while `"Copper Kalash"` is preserved in `vision_value` (lines 149–159).</details>
 3. **Production Failure:** Both `system2_intelligence.json` and `system3_voice.json` exist, but `system3_voice.json` has `status="quality_rejected"`. What `fusion_mode` does `fuse_product_modalities` emit?
    <details><summary>Reveal Answer</summary>`FusionMode.VISION_ONLY` with `ContradictionCheckStatus.SKIPPED_PARTIAL_INPUT`—`_load_system3` ignores any voice file where `status != "completed"` (lines 50–51).</details>
+
+---
+### v3.1 Surgical Code Sync (`system4/fuser.py`, Lines 209–232 & 253–259)
+
+```python
+# Lines 209-232 (only auto-resolve if conflict snapshot matches previous confirmed pair!)
+    latest_confirmed_pair: Dict[str, tuple] = {}
+    if existing:
+        for entry in existing.resolution_audit_log:
+            latest_confirmed_pair[entry.field] = (entry.previous_vision_value, entry.previous_voice_value)
+    ...
+        for c in raw_conflicts:
+            if c.field_name in confirmed_field_names:
+                prev_pair = latest_confirmed_pair.get(c.field_name)
+                if prev_pair is not None and prev_pair == (c.vision_value, c.voice_value):
+                    c.resolved = True
+            contradictions.append(c)
+
+# Lines 253-259 (atomic write)
+    out_path = resolve_within_base(meta_dir, "system4_multimodal.json")
+    tmp_path = out_path.with_name(f".system4_{product_id}.tmp")
+    tmp_path.write_text(json.dumps(record.model_dump(mode="json"), indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(out_path)
+```
+
+#### Updated Audit Status (Section 8 Delta)
+- **FIXED:** A prior `human_confirmed` resolution can no longer silently auto-resolve a **brand new** contradicting voice/vision pair on re-fusion.
+- **FIXED:** Writes atomically via temp file + `replace()`.
 

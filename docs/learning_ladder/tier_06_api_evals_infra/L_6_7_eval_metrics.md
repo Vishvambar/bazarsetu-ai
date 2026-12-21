@@ -1,11 +1,12 @@
 # Level 6.7 — System 1 Evaluation Metrics (`eval/metrics.py`)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 6.7 — System 1 Evaluation Metrics (eval/metrics.py)`
 - **Strict Prerequisites:** `L2.7` (`stage_h_fidelity.py` concepts)
-- **Exact Source Scope:** `eval/metrics.py` (**Lines 1–72**) — `compute_mask_iou`, `compute_boundary_f1`, `compute_ciede2000_delta`.
+- **Exact Source Scope:** `eval/metrics.py` (`Lines 1–75` — `compute_mask_iou`, `compute_boundary_f1`, `compute_delta_e00`)
 - **What You Will Own After This Level:**
   1. Compare **exact dilated Boundary F1 (`tolerance_px=4`)** in `eval/metrics.py` against the stricter un-dilated version in `stage_h_fidelity.py` (`L2.7`).
   2. Trace binary IoU edge cases (both masks empty → `1.0`, one empty → `0.0`).
@@ -126,4 +127,14 @@ def compute_ciede2000_delta(orig_rgb, polished_rgb, mask) -> float:
    <details><summary>Reveal Answer</summary>Both return `1.0` (lines 16–17 and lines 34–35).</details>
 3. **Production Failure:** `scikit-image` isn't installed in a lightweight CI runner. How does `compute_ciede2000_delta` change silently?
    <details><summary>Reveal Answer</summary>It falls back to Euclidean distance on OpenCV's `uint8` `RGB2LAB` (where `L` is scaled `0..255` instead of `0..100`), changing scores numerically against the `< 3.0` CIEDE2000 gate.</details>
+
+---
+### v3.1 Surgical Code Sync (`eval/metrics.py`, Lines 11–55)
+
+```python
+# Lines 13-14 & 27-28 (explicit shape guards instead of silent broadcasting error)
+    if pred_mask.shape != gt_mask.shape:
+        raise ValueError(f"Mask shape mismatch: {pred_mask.shape} != {gt_mask.shape}")
+```
+- **FIXED:** Dilation tolerance kernel uses `cv2.MORPH_ELLIPSE` for isotropic circular distance instead of square `MORPH_RECT`.
 

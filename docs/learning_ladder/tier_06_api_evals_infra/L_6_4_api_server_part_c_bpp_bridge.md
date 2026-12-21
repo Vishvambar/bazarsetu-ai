@@ -1,11 +1,12 @@
 # Level 6.4 — API Server Part C: Flutter BPP Bridge & ONDC Listings CRUD (`api/server.py`, Lines 666–888)
 
+
 ---
 
 ### Section 1: Level Header & Prerequisite Gate
 - **Level ID & Title:** `Level 6.4 — API Server Part C: Flutter BPP Bridge & Listings CRUD`
 - **Strict Prerequisites:** `L6.2`, `L6.3` (`api/server.py` Parts A & B)
-- **Exact Source Scope:** `api/server.py` (**Lines 666–888**) — `POST /api/v1/bpp/upload-image`, `POST /api/v1/bpp/publish`, `GET /api/v1/bpp/listings`, `GET /api/v1/bpp/listings/{catalog_id}`, `POST /api/v1/bpp/listings/{catalog_id}/unlist`, `DELETE /api/v1/bpp/listings/{catalog_id}`, plus alias routes `/api/v1/bpp/products/{product_id}/approve` and `/api/v1/bpp/jobs/{job_id}/refine`.
+- **Exact Source Scope:** `api/server.py` Part C (`Lines 816–1205` — sync studio image, BPP upload, honest local listing CRUD, BPP aliases)
 - **What You Will Own After This Level:**
   1. Explain the `image_type` routing rule (`"studio"` or `"gallery*"` → System 1 studio pipeline; `"raw"` or `"raw_gallery_*"` → untouched vault archival only).
   2. Trace how publishing an ONDC listing persists to `CATALOG_DB` (`active_listings.json`) AND locks `"PUBLISHED_ON_ONDC"` inside the Product Master metadata.
@@ -137,4 +138,10 @@ async def delete_artisan_listing(catalog_id: str) -> dict:
    <details><summary>Reveal Answer</summary>Yes to System 1 (`image_type_norm = "gallery_2"` starts with `"gallery"`), NO to System 2 auto-trigger (`image_type_norm == "studio"` is `False`).</details>
 3. **Production Failure:** A seller publishes `catalog_id="new_sku"` without uploading any images yet. What side effect happens on disk?
    <details><summary>Reveal Answer</summary>`publish_artisan_listing` calls `engine.master_manager.init_bundle("new_sku")` (line 791), creating 7 empty directories even though no metadata file exists.</details>
+
+---
+### v3.1 Surgical Code Sync (`api/server.py`, Lines 816–1205)
+- **Non-Blocking Offload (`lines 828–999`):** `process_studio_image_sync` and `bpp_upload_image` now validate `catalog_id` (`400`), stream via `_save_upload_limited` (`413`), and offload `engine.process_single` to `loop.run_in_executor(executor, ...)` so `/health` never stalls.
+- **Honest Local Save (`lines 1006–1081`):** `publish_artisan_listing` writes `status="LOCAL_LISTING_SAVED"`, `external_marketplace_status="NOT_SUBMITTED"`, checks seller ownership (`403`), updates metadata atomically, and upserts to `DurableStore`.
+- **Scoped Listing CRUD (`lines 1083–1182`):** `fetch_published_listings`, `fetch_single_listing`, `unlist_artisan_listing`, and `delete_artisan_listing` enforce `X-Seller-Id` ownership (`403`) and merge/sync with SQLite.
 
