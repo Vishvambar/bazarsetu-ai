@@ -12,3 +12,4 @@ This folder tracks what is implemented and offline-verified in **BaazarSetu V3.0
 - **Offline Test Suite:** `33/33` passing (`python3 -m unittest eval.test_product_master_security eval.test_system2_engine eval.test_system2_eval eval.test_system2_steps5_6 eval.test_system2_api_concurrency eval.test_system3_voice eval.test_system4_fusion eval.test_phase1_phase2_phase3`)
 - **Core Seller Flow:** Implemented end-to-end across Systems 1–9 (photo ± voice → fusion & conflict gate → editable draft → deterministic pricing → explicit approval → idempotent `LOCAL_LISTING_SAVED` in SQLite).
 - **Still Pending on Your End:** Real GPU inference (BiRefNet, SAM 2, Gemma 4, SigLIP), human-annotated segmentation masks, consented HI/MR/EN voice clips + transcripts for WER, and optional external ONDC Beckn integration.
+

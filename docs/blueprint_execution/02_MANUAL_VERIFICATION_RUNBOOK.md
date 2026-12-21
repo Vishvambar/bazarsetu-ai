@@ -130,3 +130,4 @@ Do **not** start these until Steps 1–5 are green:
 - **Multi-View Same-Product Consistency Check:** Verify front/back/side photos belong to the same SKU via SigLIP.
 - **ML / Market-Comp Pricing:** Requires real historical sales data (deterministic cost/margin is already live).
 - **Scale Infra (Redis/Celery, S3/CDN, MLflow):** Only add when concurrent traffic or multi-host deployment justifies it.
+
