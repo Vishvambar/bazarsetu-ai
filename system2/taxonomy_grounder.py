@@ -13,6 +13,7 @@ when grounded confidence drops below 0.75.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -373,7 +374,7 @@ class TaxonomyGrounder:
             if leaf.subcategory.lower() == raw_sub:
                 score += 4.0
             for alias in leaf.aliases:
-                if alias in haystack:
+                if re.search(rf"\b{re.escape(alias)}\b", haystack):
                     score += 3.0
             leaf_tokens = set(leaf.subcategory.lower().replace("&", " ").split()) | set(
                 leaf.category.lower().replace("&", " ").split()
@@ -436,14 +437,20 @@ class TaxonomyGrounder:
 
         domain_consistent = True
         resolved_domain = matched_leaf.domain_code
-        if any(tok in blob for tok in _FOOD_KEYWORDS):
+        blob_tokens = set(re.findall(r"[a-z]+", blob))
+        if blob_tokens & set(_FOOD_KEYWORDS):
             if resolved_domain != ONDCDomainCode.GROCERY:
                 domain_consistent = False
                 resolved_domain = ONDCDomainCode.GROCERY
-        elif any(tok in blob for tok in _TEXTILE_KEYWORDS):
+        elif blob_tokens & set(_TEXTILE_KEYWORDS):
             if resolved_domain != ONDCDomainCode.FASHION:
                 domain_consistent = False
                 resolved_domain = ONDCDomainCode.FASHION
+
+        if not domain_consistent:
+            same_domain_leaves = [lf for lf in self.leaves if lf.domain_code == resolved_domain]
+            if same_domain_leaves:
+                matched_leaf = same_domain_leaves[0]
 
         base_conf = float(output.ondc_taxonomy.confidence)
         if output.ondc_taxonomy.domain_code != resolved_domain:

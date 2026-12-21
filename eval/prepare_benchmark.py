@@ -71,10 +71,12 @@ def create_synthetic_artisan_benchmark(output_dir: Path) -> List[Tuple[Path, Pat
     # Rectangular cloth
     cv2.rectangle(img3, (250, 200), (750, 750), (140, 35, 180), -1) # Crimson silk
     cv2.rectangle(mask3, (250, 200), (750, 750), 255, -1)
-    # Tassels / fringe (loose threads)
+    # Tassels / fringe (loose threads) — seeded and shared offset so image & mask align exactly
+    rng = np.random.default_rng(42)
     for tx in range(260, 740, 8):
-        cv2.line(img3, (tx, 750), (tx + np.random.randint(-4, 4), 820), (100, 25, 140), 2)
-        cv2.line(mask3, (tx, 750), (tx + np.random.randint(-4, 4), 820), 255, 2)
+        dx = int(rng.integers(-4, 5))
+        cv2.line(img3, (tx, 750), (tx + dx, 820), (100, 25, 140), 2)
+        cv2.line(mask3, (tx, 750), (tx + dx, 820), 255, 2)
         
     p3_img, p3_mask = output_dir / "03_handloom_silk.jpg", output_dir / "03_handloom_silk_mask.png"
     cv2.imwrite(str(p3_img), img3)

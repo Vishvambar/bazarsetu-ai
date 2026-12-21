@@ -10,6 +10,8 @@ import numpy as np
 
 def compute_mask_iou(pred_mask: np.ndarray, gt_mask: np.ndarray) -> float:
     """Computes Intersection over Union for binary segmentation masks."""
+    if pred_mask.shape != gt_mask.shape:
+        raise ValueError(f"Mask shape mismatch: {pred_mask.shape} != {gt_mask.shape}")
     p_bin = pred_mask > 128
     g_bin = gt_mask > 128
     intersection = np.logical_and(p_bin, g_bin).sum()
@@ -20,9 +22,10 @@ def compute_mask_iou(pred_mask: np.ndarray, gt_mask: np.ndarray) -> float:
 
 def compute_boundary_f1(pred_mask: np.ndarray, gt_mask: np.ndarray, tolerance_px: int = 4) -> float:
     """
-    Standard Boundary F1-score (BF-score).
-    Evaluates contour alignment with spatial tolerance theta.
+    Standard Boundary F1-score (BF-score) with circular spatial tolerance.
     """
+    if pred_mask.shape != gt_mask.shape:
+        raise ValueError(f"Mask shape mismatch: {pred_mask.shape} != {gt_mask.shape}")
     p_bin = (pred_mask > 128).astype(np.uint8)
     g_bin = (gt_mask > 128).astype(np.uint8)
 
@@ -30,21 +33,21 @@ def compute_boundary_f1(pred_mask: np.ndarray, gt_mask: np.ndarray, tolerance_px
     b_pred = cv2.morphologyEx(p_bin, cv2.MORPH_GRADIENT, k1) > 0
     b_gt = cv2.morphologyEx(g_bin, cv2.MORPH_GRADIENT, k1) > 0
 
-    pred_count = b_pred.sum()
-    gt_count = b_gt.sum()
+    pred_count = int(b_pred.sum())
+    gt_count = int(b_gt.sum())
 
     if pred_count == 0 and gt_count == 0:
         return 1.0
     if pred_count == 0 or gt_count == 0:
         return 0.0
 
-    # Tolerance dilation window (standard spatial slack theta)
-    k_tol = cv2.getStructuringElement(cv2.MORPH_RECT, (2 * tolerance_px + 1, 2 * tolerance_px + 1))
+    # Circular tolerance dilation window (avoids square diagonal bias)
+    k_tol = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * tolerance_px + 1, 2 * tolerance_px + 1))
     b_pred_dil = cv2.dilate(b_pred.astype(np.uint8), k_tol) > 0
     b_gt_dil = cv2.dilate(b_gt.astype(np.uint8), k_tol) > 0
 
-    precision = np.logical_and(b_pred, b_gt_dil).sum() / (pred_count + 1e-6)
-    recall = np.logical_and(b_gt, b_pred_dil).sum() / (gt_count + 1e-6)
+    precision = int(np.logical_and(b_pred, b_gt_dil).sum()) / (pred_count + 1e-6)
+    recall = int(np.logical_and(b_gt, b_pred_dil).sum()) / (gt_count + 1e-6)
 
     if precision + recall == 0:
         return 0.0

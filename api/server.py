@@ -7,25 +7,31 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import hmac
 import json
 import logging
 import os
 import shutil
+import threading
 import uuid
+import weakref
 from pathlib import Path
 from typing import Dict, List, Optional
 import cv2
 import numpy as np
 import torch
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, JSONResponse
 
 from api.schemas import (
     ArtisanListingPayload,
     BatchUploadResponse,
     BppUploadImageResponse,
+    DraftApproveRequest,
+    DraftBuildRequest,
+    DraftEditRequest,
+    DraftResponse,
     DuplicateCandidateInfo,
     FidelityInfo,
     HealthResponse,
@@ -33,6 +39,10 @@ from api.schemas import (
     JobStatusResponse,
     LatencyInfo,
     ListingsListResponse,
+    LocalListingSaveResponse,
+    ObservabilityEventsResponse,
+    PricingCalculateRequest,
+    PricingCalculateResponse,
     PublishResponse,
     SellerApprovalRequest,
     SellerApprovalResponse,
@@ -54,7 +64,8 @@ from api.schemas import (
 )
 from config import CONFIG
 from core.device import DEVICE_MGR
-from core.product_master import safe_path_segment
+from core.product_master import resolve_within_base, safe_path_segment
+from core.store import DurableStore
 from pipeline.orchestrator import PipelineExecutionResult, System1Pipeline
 from system2.engine import System2Engine
 from system2.question_generator import apply_mcq_answers, generate_product_mcqs
@@ -74,6 +85,14 @@ from system3 import (
     UploadedClipInput,
 )
 from system4 import fuse_product_modalities, resolve_multimodal_record
+from system4.schemas import MultimodalProductRecord
+from system5.catalogue_builder import (
+    CatalogueDraft,
+    CatalogueDraftBuilder,
+    PublishGateError,
+    persist_draft_json,
+)
+from system6.pricing import calculate_bulk_tiers, calculate_pricing
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("BazarSetu.API")
@@ -84,23 +103,109 @@ app = FastAPI(
     version="3.0.0"
 )
 
-# CORS middleware for mobile/web apps
+# CORS middleware for mobile/web apps (private defaults, no wildcard+credentials)
+_raw_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost,http://127.0.0.1,http://localhost:3000")
+_allowed_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()]
+_allow_creds = "*" not in _allowed_origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_allowed_origins,
+    allow_credentials=_allow_creds,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Seller-Id", "X-API-Key"],
 )
 
-# Mount storage directory for static asset delivery
-CONFIG.storage_root.mkdir(parents=True, exist_ok=True)
-app.mount("/storage", StaticFiles(directory=str(CONFIG.storage_root)), name="storage")
+MAX_IMAGE_UPLOAD_BYTES = int(os.getenv("MAX_IMAGE_UPLOAD_BYTES", str(25 * 1024 * 1024)))
+MAX_AUDIO_UPLOAD_BYTES = int(os.getenv("MAX_AUDIO_UPLOAD_BYTES", str(25 * 1024 * 1024)))
+DEFAULT_SELLER_ID = "default_artisan"
+_PUBLIC_PRODUCT_FOLDERS = {"marketplace", "thumbnails"}
 
-# Mount uploads directory for Flutter BPP static file compatibility
-uploads_dir = CONFIG.storage_root / "uploads"
-uploads_dir.mkdir(parents=True, exist_ok=True)
-app.mount("/uploads", StaticFiles(directory=str(uploads_dir)), name="uploads")
+CONFIG.storage_root.mkdir(parents=True, exist_ok=True)
+
+
+def _check_api_key(x_api_key: Optional[str]) -> None:
+    expected = os.getenv("BAZARSETU_API_KEY")
+    if expected:
+        if not x_api_key or not hmac.compare_digest(x_api_key, expected):
+            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key.")
+
+
+def _resolve_seller_id(
+    x_seller_id: Optional[str] = None,
+    x_api_key: Optional[str] = None,
+) -> str:
+    _check_api_key(x_api_key)
+    raw = (x_seller_id or "").strip()
+    if not raw:
+        return DEFAULT_SELLER_ID
+    try:
+        return safe_path_segment(raw, "X-Seller-Id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+def _save_upload_limited(upload: UploadFile, dest_path: Path, max_bytes: int) -> int:
+    total = 0
+    chunk_size = 1024 * 1024
+    with open(dest_path, "wb") as out:
+        while True:
+            chunk = upload.file.read(chunk_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                out.close()
+                if dest_path.exists():
+                    dest_path.unlink()
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Upload exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MB.",
+                )
+            out.write(chunk)
+    return total
+
+
+def _assert_within_storage_root(raw_path: str, field_name: str = "path") -> Path:
+    root_real = os.path.realpath(str(CONFIG.storage_root))
+    cand_real = os.path.realpath(raw_path)
+    if not cand_real.startswith(root_real + os.sep):
+        raise HTTPException(
+            status_code=400,
+            detail=f"{field_name} must reside inside the configured storage root.",
+        )
+    return Path(cand_real)
+
+
+@app.get("/storage/{subpath:path}", tags=["Media"])
+def serve_public_storage_asset(subpath: str):
+    """
+    Private-by-default static asset route:
+    Serves ONLY derived marketplace/thumbnail images inside products/<id>/.
+    Blocks original uploads, audio clips, metadata, SQLite DB, and catalog JSON.
+    """
+    parts = [p for p in subpath.replace("\\", "/").split("/") if p]
+    if (
+        len(parts) != 4
+        or parts[0] != "products"
+        or parts[2] not in _PUBLIC_PRODUCT_FOLDERS
+    ):
+        raise HTTPException(status_code=403, detail="Access to private storage path is forbidden.")
+    try:
+        safe_pid = safe_path_segment(parts[1], "product_id")
+        safe_file = safe_path_segment(parts[3], "filename")
+        target = resolve_within_base(CONFIG.storage_root, "products", safe_pid, parts[2], safe_file)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid asset path.")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Asset not found.")
+    return FileResponse(str(target))
+
+
+@app.get("/uploads/{subpath:path}", tags=["Media"])
+def block_private_uploads(subpath: str):
+    """Block unauthenticated public serving of raw uploads."""
+    raise HTTPException(status_code=403, detail="Direct access to private uploads is forbidden.")
+
 
 # In-memory and persisted job state repositories
 JOBS_DB: Dict[str, Dict] = {}
@@ -113,22 +218,38 @@ siglip_encoder: Optional[SigLIPEncoder] = None
 taxonomy_grounder: Optional[TaxonomyGrounder] = None
 visual_index: Optional[VisualDuplicateIndex] = None
 system3_engine: Optional[System3VoiceEngine] = None
+durable_store: Optional[DurableStore] = None
+durable_store_path: Optional[Path] = None
 executor = ThreadPoolExecutor(max_workers=max(2, DEVICE_MGR.device_count * 2))
 system2_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="system2-gpu1")
 MAIN_EVENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
-_LOCK_INIT_GUARD = __import__("threading").Lock()
-_SYSTEM2_GPU1_LOCKS: Dict[int, asyncio.Lock] = {}
+_LOCK_INIT_GUARD = threading.Lock()
+_SYSTEM2_GPU1_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def get_durable_store() -> DurableStore:
+    global durable_store, durable_store_path
+    target = CONFIG.storage_root / "bazarsetu.db"
+    if durable_store is None or durable_store_path != target:
+        if durable_store is not None:
+            try:
+                durable_store.close()
+            except Exception:
+                pass
+        durable_store = DurableStore(target)
+        durable_store_path = target
+    return durable_store
 
 
 def _get_system2_gpu1_lock() -> asyncio.Lock:
     """Return the single per-event-loop asyncio.Lock serializing GPU 1 llama.cpp calls."""
     loop = asyncio.get_running_loop()
-    loop_id = id(loop)
     with _LOCK_INIT_GUARD:
-        lock = _SYSTEM2_GPU1_LOCKS.get(loop_id)
+        lock = _SYSTEM2_GPU1_LOCKS.get(loop)
         if lock is None:
             lock = asyncio.Lock()
-            _SYSTEM2_GPU1_LOCKS[loop_id] = lock
+            _SYSTEM2_GPU1_LOCKS[loop] = lock
         return lock
 
 
@@ -169,6 +290,8 @@ def get_system3_engine() -> System3VoiceEngine:
             storage_root=CONFIG.storage_root,
             extractor=extractor,
         )
+    elif system2_engine is not None and isinstance(system3_engine.extractor, Gemma4VoiceExtractor):
+        system3_engine.extractor.system2_engine = system2_engine
     return system3_engine
 
 def _load_catalog_store():
@@ -183,8 +306,13 @@ def _load_catalog_store():
 
 def _save_catalog_store():
     try:
-        with open(CATALOG_STORE_FILE, "w", encoding="utf-8") as f:
+        CATALOG_STORE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CATALOG_STORE_FILE.with_name(f".{CATALOG_STORE_FILE.name}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(CATALOG_DB, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(CATALOG_STORE_FILE)
     except Exception as e:
         logger.warning(f"Could not save catalog store: {e}")
 
@@ -261,8 +389,10 @@ def _run_pipeline_job(job_id: str, temp_image_path: Path, product_id: str, force
             "fidelity": FidelityInfo(
                 delta_e00=res.delta_e00,
                 boundary_f1=res.boundary_f1,
-                mask_iou=0.96,
-                verified=(res.status == "COMPLETED")
+                mask_iou=res.mask_iou,
+                segmentation_evaluated=res.segmentation_evaluated,
+                metric_note=res.metric_note,
+                verified=(res.status == "COMPLETED"),
             ),
             "latencies": LatencyInfo(
                 gpu_inference_latency_ms=res.gpu_inference_latency_ms,
@@ -271,6 +401,34 @@ def _run_pipeline_job(job_id: str, temp_image_path: Path, product_id: str, force
             "metadata_path": res.metadata_path,
             "raw_result": res
         })
+        try:
+            store = get_durable_store()
+            persisted = {k: v for k, v in JOBS_DB[job_id].items() if k != "raw_result"}
+            if persisted.get("fidelity") is not None:
+                persisted["fidelity"] = persisted["fidelity"].model_dump()
+            if persisted.get("latencies") is not None:
+                persisted["latencies"] = persisted["latencies"].model_dump()
+            if isinstance(persisted.get("status"), JobStatus):
+                persisted["status"] = persisted["status"].value
+            store.upsert_job(
+                job_id=job_id,
+                system="system1",
+                product_id=product_id,
+                status=final_status.value,
+                payload=persisted,
+                seller_id=JOBS_DB[job_id].get("seller_id", DEFAULT_SELLER_ID),
+            )
+            store.record_event(
+                system="system1",
+                model_name=res.model_name,
+                model_version=res.model_version,
+                status=res.status,
+                latency_ms=res.total_latency_ms,
+                product_id=product_id,
+                detail={"quality_code": res.quality_code, "segmentation_evaluated": res.segmentation_evaluated},
+            )
+        except Exception as store_exc:
+            logger.warning(f"Could not persist job {job_id} to DurableStore: {store_exc}")
         logger.info(f"Job {job_id} finished with status {final_status} in {res.total_latency_ms:.1f} ms.")
         if final_status == JobStatus.COMPLETED:
             _maybe_auto_trigger_system2(
@@ -344,16 +502,19 @@ async def upload_product_image(
     Accepts raw smartphone photo and responds with HTTP 202 Accepted in < 300 ms.
     """
     product_id = product_id or f"prod_{uuid.uuid4().hex[:10]}"
+    try:
+        product_id = safe_path_segment(product_id, "product_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     job_id = f"job_{uuid.uuid4().hex[:12]}"
 
-    # Save uploaded file to temp buffer
+    # Save uploaded file to temp buffer with streaming size cap
     temp_dir = CONFIG.storage_root / "temp_uploads"
     temp_dir.mkdir(parents=True, exist_ok=True)
     suffix = Path(file.filename or "upload.jpg").suffix or ".jpg"
     temp_file = temp_dir / f"{job_id}{suffix}"
 
-    with open(temp_file, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    _save_upload_limited(file, temp_file, MAX_IMAGE_UPLOAD_BYTES)
 
     # Register job in UPLOADED state
     JOBS_DB[job_id] = {
@@ -402,6 +563,10 @@ async def upload_product_batch(
         raise HTTPException(status_code=400, detail="Batch size must be between 1 and 10 photographs (recommended 2-5 angles).")
 
     product_id = product_id or f"prod_{uuid.uuid4().hex[:10]}"
+    try:
+        product_id = safe_path_segment(product_id, "product_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     batch_id = f"batch_{uuid.uuid4().hex[:12]}"
     upload_responses: List[UploadResponse] = []
 
@@ -413,8 +578,7 @@ async def upload_product_batch(
         suffix = Path(file.filename or "upload.jpg").suffix or ".jpg"
         temp_file = temp_dir / f"{job_id}{suffix}"
 
-        with open(temp_file, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        _save_upload_limited(file, temp_file, MAX_IMAGE_UPLOAD_BYTES)
 
         JOBS_DB[job_id] = {
             "job_id": job_id,
@@ -460,10 +624,30 @@ def get_job_status(job_id: str):
     Polling Endpoint for Amar's Flutter App:
     Returns job progress: UPLOADED -> PROCESSING -> VALIDATING -> COMPLETED
     """
-    if job_id not in JOBS_DB:
-        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
-    
-    data = JOBS_DB[job_id]
+    data = JOBS_DB.get(job_id)
+    if data is None:
+        persisted = get_durable_store().get_job(job_id)
+        if persisted is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        data = persisted
+        return JobStatusResponse(
+            job_id=data["job_id"],
+            product_id=data["product_id"],
+            asset_id=data.get("asset_id"),
+            status=JobStatus(data["status"]),
+            seller_message=data["seller_message"],
+            quality_code=data["quality_code"],
+            created_at_iso=data["created_at_iso"],
+            completed_at_iso=data.get("completed_at_iso"),
+            urls=data.get("urls"),
+            bounding_box=data.get("bounding_box"),
+            model_name=data.get("model_name"),
+            model_version=data.get("model_version"),
+            fidelity=FidelityInfo(**data["fidelity"]) if isinstance(data.get("fidelity"), dict) else data.get("fidelity"),
+            latencies=LatencyInfo(**data["latencies"]) if isinstance(data.get("latencies"), dict) else data.get("latencies"),
+            seller_approval_status=data.get("seller_approval_status", "PENDING_SELLER_REVIEW"),
+        )
+
     return JobStatusResponse(
         job_id=data["job_id"],
         product_id=data["product_id"],
@@ -541,8 +725,10 @@ def refine_segmentation(job_id: str, req: TapRefineRequest):
     job_data["fidelity"] = FidelityInfo(
         delta_e00=fid_res.delta_e00,
         boundary_f1=fid_res.boundary_f1,
-        mask_iou=0.98,
-        verified=fid_res.verified
+        mask_iou=fid_res.mask_iou,
+        segmentation_evaluated=fid_res.segmentation_evaluated,
+        metric_note=fid_res.metric_note,
+        verified=fid_res.verified,
     )
     job_data["seller_message"] = "Edge refined successfully. Ready for seller review."
     
@@ -553,32 +739,73 @@ def refine_segmentation(job_id: str, req: TapRefineRequest):
     response_model=SellerApprovalResponse,
     tags=["Product Image Intelligence"]
 )
-def approve_product_listing(product_id: str, req: SellerApprovalRequest):
+def approve_product_listing(
+    product_id: str,
+    req: SellerApprovalRequest,
+    x_seller_id: Optional[str] = Header(default=None, alias="X-Seller-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+):
     """
     Seller Handshake Endpoint ("Sahi Hai"):
-    Locks seller approval and persists status in the Product Master metadata.
+    Locks seller approval and persists status in the exact Product Master metadata file.
     """
-    engine = get_pipeline_engine()
-    dirs = engine.master_manager.init_bundle(product_id)
-    meta_files = list(dirs["metadata"].glob("*_metadata.json"))
-    if not meta_files:
-        raise HTTPException(status_code=404, detail=f"No metadata found for product '{product_id}'.")
+    seller_id = _resolve_seller_id(x_seller_id, x_api_key)
+    try:
+        safe_pid = safe_path_segment(product_id, "product_id")
+        meta_dir = resolve_within_base(CONFIG.storage_root / "products", safe_pid, "metadata")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
-    latest_meta = sorted(meta_files)[-1]
-    with open(latest_meta, "r", encoding="utf-8") as f:
+    if not meta_dir.exists():
+        raise HTTPException(status_code=404, detail=f"No metadata found for product '{safe_pid}'.")
+
+    if req.asset_id:
+        try:
+            safe_aid = safe_path_segment(req.asset_id, "asset_id")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        target_meta = resolve_within_base(meta_dir, f"{safe_aid}_metadata.json")
+        if not target_meta.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Metadata for asset_id '{safe_aid}' not found under product '{safe_pid}'.",
+            )
+    else:
+        meta_files = list(meta_dir.glob("*_metadata.json"))
+        if not meta_files:
+            raise HTTPException(status_code=404, detail=f"No metadata found for product '{safe_pid}'.")
+        target_meta = max(meta_files, key=lambda p: p.stat().st_mtime)
+
+    with open(target_meta, "r", encoding="utf-8") as f:
         meta_data = json.load(f)
 
     status_str = "APPROVED_SAHI_HAI" if req.seller_approved else "REJECTED_BY_SELLER"
     meta_data["seller_approval_status"] = status_str
     meta_data["seller_approval_timestamp"] = datetime.now(timezone.utc).isoformat()
+    meta_data["seller_id"] = seller_id
     if req.feedback_note:
         meta_data["seller_feedback_note"] = req.feedback_note
 
-    with open(latest_meta, "w", encoding="utf-8") as f:
+    tmp_meta = target_meta.with_name(f".{target_meta.name}.tmp")
+    with open(tmp_meta, "w", encoding="utf-8") as f:
         json.dump(meta_data, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp_meta.replace(target_meta)
+
+    try:
+        get_durable_store().record_approval(
+            product_id=safe_pid,
+            seller_id=seller_id,
+            approval_status=status_str,
+            asset_id=meta_data.get("asset_id"),
+            feedback_note=req.feedback_note,
+        )
+    except Exception as exc:
+        logger.warning(f"Could not record approval in DurableStore: {exc}")
 
     return SellerApprovalResponse(
-        product_id=product_id,
+        product_id=safe_pid,
         asset_id=meta_data.get("asset_id", ""),
         status=status_str,
         message="Seller approval successfully locked into Product Master audit history."
@@ -609,6 +836,10 @@ async def process_studio_image_sync(
     Runs BiRefNet matting, polish, and grounded shadow composite in ~1.1s.
     """
     catalog_id = catalog_id or f"craft_{uuid.uuid4().hex[:10]}"
+    try:
+        catalog_id = safe_path_segment(catalog_id, "catalog_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     base_url = str(request.base_url).rstrip("/")
     if request.headers.get("x-forwarded-proto") == "https" and base_url.startswith("http://"):
         base_url = "https://" + base_url[len("http://"):]
@@ -618,13 +849,13 @@ async def process_studio_image_sync(
     temp_dir.mkdir(parents=True, exist_ok=True)
     temp_file = temp_dir / f"sync_{uuid.uuid4().hex[:12]}{suffix}"
 
-    with open(temp_file, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    _save_upload_limited(file, temp_file, MAX_IMAGE_UPLOAD_BYTES)
 
     try:
         engine = get_pipeline_engine()
-        res: PipelineExecutionResult = engine.process_single(
-            temp_file, product_id=catalog_id, force=force
+        loop = asyncio.get_running_loop()
+        res: PipelineExecutionResult = await loop.run_in_executor(
+            executor, lambda: engine.process_single(temp_file, product_id=catalog_id, force=force)
         )
 
         p_market = Path(res.marketplace_image_path) if res.marketplace_image_path else None
@@ -654,8 +885,10 @@ async def process_studio_image_sync(
             fidelity=FidelityInfo(
                 delta_e00=res.delta_e00,
                 boundary_f1=res.boundary_f1,
-                mask_iou=0.96,
-                verified=(res.status == "COMPLETED")
+                mask_iou=res.mask_iou,
+                segmentation_evaluated=res.segmentation_evaluated,
+                metric_note=res.metric_note,
+                verified=(res.status == "COMPLETED"),
             ),
             latency_ms=res.total_latency_ms
         )
@@ -683,6 +916,10 @@ async def bpp_upload_image(
     Returns HTTP 200 with public URL formatted for Flutter's Image.network.
     """
     catalog_id = catalog_id or f"craft_{uuid.uuid4().hex[:10]}"
+    try:
+        catalog_id = safe_path_segment(catalog_id, "catalog_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     base_url = str(request.base_url).rstrip("/")
     if request.headers.get("x-forwarded-proto") == "https" and base_url.startswith("http://"):
         base_url = "https://" + base_url[len("http://"):]
@@ -692,8 +929,7 @@ async def bpp_upload_image(
     temp_dir.mkdir(parents=True, exist_ok=True)
     temp_file = temp_dir / f"bpp_{uuid.uuid4().hex[:12]}{suffix}"
 
-    with open(temp_file, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    _save_upload_limited(file, temp_file, MAX_IMAGE_UPLOAD_BYTES)
 
     try:
         engine = get_pipeline_engine()
@@ -702,8 +938,9 @@ async def bpp_upload_image(
             image_type_norm == "studio" or image_type_norm.startswith("gallery")
         )
         if is_studio_or_gallery:
-            res: PipelineExecutionResult = engine.process_single(
-                temp_file, product_id=catalog_id, force=force
+            loop = asyncio.get_running_loop()
+            res: PipelineExecutionResult = await loop.run_in_executor(
+                executor, lambda: engine.process_single(temp_file, product_id=catalog_id, force=force)
             )
 
             p_market = Path(res.marketplace_image_path) if res.marketplace_image_path else None
@@ -770,42 +1007,72 @@ async def bpp_upload_image(
     "/api/v1/bpp/publish",
     response_model=PublishResponse,
     status_code=status.HTTP_200_OK,
-    tags=["Artisan App", "ONDC Beckn Integration"]
+    tags=["Artisan App", "Local Listing Persistence"]
 )
-async def publish_artisan_listing(listing: ArtisanListingPayload):
+async def publish_artisan_listing(
+    listing: ArtisanListingPayload,
+    x_seller_id: Optional[str] = Header(default=None, alias="X-Seller-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+):
     """
-    Receives finalized artisan listing from Amar's Flutter App ("ONDC par Prakashan Karein").
-    Persists listing in catalog store and locks seller approval status in Product Master.
+    Persists a seller-confirmed listing locally inside the demo store.
+    Does NOT submit to an external ONDC Beckn gateway.
     """
-    cid = listing.catalog_id
+    caller_seller = _resolve_seller_id(x_seller_id, x_api_key)
+    try:
+        cid = safe_path_segment(listing.catalog_id, "catalog_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    existing = CATALOG_DB.get(cid) or get_durable_store().get_listing(cid)
+    if existing and existing.get("seller_id") and existing.get("seller_id") != caller_seller:
+        raise HTTPException(status_code=403, detail="Cannot overwrite another seller's listing.")
+
+    owner_seller = caller_seller if x_seller_id else (listing.seller_id or caller_seller)
     payload_dict = listing.model_dump()
-    payload_dict["status"] = "PUBLISHED"
-    payload_dict["published_at_iso"] = datetime.now(timezone.utc).isoformat()
+    payload_dict["catalog_id"] = cid
+    payload_dict["seller_id"] = owner_seller
+    payload_dict["status"] = "LOCAL_LISTING_SAVED"
+    payload_dict["external_marketplace_status"] = "NOT_SUBMITTED"
+    payload_dict["saved_at_iso"] = datetime.now(timezone.utc).isoformat()
 
     CATALOG_DB[cid] = payload_dict
     _save_catalog_store()
+    get_durable_store().upsert_listing(
+        catalog_id=cid,
+        seller_id=owner_seller,
+        status="LOCAL_LISTING_SAVED",
+        listing=payload_dict,
+        external_marketplace_status="NOT_SUBMITTED",
+    )
 
-    # Also lock approval into Product Master metadata if bundle exists
-    engine = get_pipeline_engine()
-    dirs = engine.master_manager.init_bundle(cid)
-    meta_files = list(dirs["metadata"].glob("*_metadata.json"))
-    if meta_files:
-        latest_meta = sorted(meta_files)[-1]
-        try:
-            with open(latest_meta, "r", encoding="utf-8") as f:
-                meta_data = json.load(f)
-            meta_data["seller_approval_status"] = "PUBLISHED_ON_ONDC"
-            meta_data["seller_approval_timestamp"] = datetime.now(timezone.utc).isoformat()
-            meta_data["ondc_listing_payload"] = payload_dict
-            with open(latest_meta, "w", encoding="utf-8") as f:
-                json.dump(meta_data, f, indent=2)
-        except Exception as e:
-            logger.warning(f"Could not update product metadata for {cid}: {e}")
+    # Also update Product Master metadata if bundle already exists
+    meta_dir = resolve_within_base(CONFIG.storage_root / "products", cid, "metadata")
+    if meta_dir.exists():
+        meta_files = list(meta_dir.glob("*_metadata.json"))
+        if meta_files:
+            latest_meta = max(meta_files, key=lambda p: p.stat().st_mtime)
+            try:
+                with open(latest_meta, "r", encoding="utf-8") as f:
+                    meta_data = json.load(f)
+                meta_data["seller_approval_status"] = "LOCAL_LISTING_SAVED"
+                meta_data["external_marketplace_status"] = "NOT_SUBMITTED"
+                meta_data["seller_approval_timestamp"] = datetime.now(timezone.utc).isoformat()
+                meta_data["local_listing_payload"] = payload_dict
+                tmp_meta = latest_meta.with_name(f".{latest_meta.name}.tmp")
+                with open(tmp_meta, "w", encoding="utf-8") as f:
+                    json.dump(meta_data, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                tmp_meta.replace(latest_meta)
+            except Exception as e:
+                logger.warning(f"Could not update product metadata for {cid}: {e}")
 
-    logger.info(f"Listing '{listing.title_en}' ({cid}) published successfully.")
+    logger.info(f"Listing '{listing.title_en}' ({cid}) saved locally (external_marketplace_status=NOT_SUBMITTED).")
     return PublishResponse(
-        status="PUBLISHED",
-        message=f"Listing '{listing.title_en}' is active and ready on ONDC rails.",
+        status="LOCAL_LISTING_SAVED",
+        external_marketplace_status="NOT_SUBMITTED",
+        message=f"Listing '{listing.title_en}' saved locally (not submitted to external ONDC network).",
         catalog_id=cid,
         artisan=listing.artisan_name,
         fair_price_inr=listing.fair_price,
@@ -816,11 +1083,24 @@ async def publish_artisan_listing(listing: ArtisanListingPayload):
 @app.get(
     "/api/v1/bpp/listings",
     status_code=status.HTTP_200_OK,
-    tags=["Artisan App", "ONDC Beckn Integration"]
+    tags=["Artisan App", "Local Listing Persistence"]
 )
-async def fetch_published_listings() -> dict:
-    """Fetch all active listings for Flutter's ExploreScreen and CatalogController."""
-    active = [item for item in CATALOG_DB.values() if item.get("status") == "PUBLISHED"]
+async def fetch_published_listings(
+    x_seller_id: Optional[str] = Header(default=None, alias="X-Seller-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> dict:
+    """Fetch local saved listings (scoped to X-Seller-Id when provided)."""
+    caller_seller = _resolve_seller_id(x_seller_id, x_api_key) if (x_seller_id or os.getenv("BAZARSETU_API_KEY")) else None
+    merged: Dict[str, Dict] = dict(CATALOG_DB)
+    for rec in get_durable_store().list_listings():
+        cid = rec.get("catalog_id")
+        if cid and cid not in merged:
+            merged[cid] = rec
+    active = [
+        item for item in merged.values()
+        if item.get("status") in ("LOCAL_LISTING_SAVED", "PUBLISHED")
+        and (caller_seller is None or item.get("seller_id") == caller_seller)
+    ]
     return {
         "count": len(active),
         "listings": active
@@ -829,43 +1109,76 @@ async def fetch_published_listings() -> dict:
 @app.get(
     "/api/v1/bpp/listings/{catalog_id}",
     status_code=status.HTTP_200_OK,
-    tags=["Artisan App", "ONDC Beckn Integration"]
+    tags=["Artisan App", "Local Listing Persistence"]
 )
-async def fetch_single_listing(catalog_id: str) -> dict:
+async def fetch_single_listing(
+    catalog_id: str,
+    x_seller_id: Optional[str] = Header(default=None, alias="X-Seller-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> dict:
     """Fetch single listing by ID."""
-    if catalog_id not in CATALOG_DB:
+    caller_seller = _resolve_seller_id(x_seller_id, x_api_key) if (x_seller_id or os.getenv("BAZARSETU_API_KEY")) else None
+    item = CATALOG_DB.get(catalog_id) or get_durable_store().get_listing(catalog_id)
+    if item is None:
         raise HTTPException(status_code=404, detail=f"Listing '{catalog_id}' not found.")
-    return CATALOG_DB[catalog_id]
+    if caller_seller and item.get("seller_id") and item.get("seller_id") != caller_seller:
+        raise HTTPException(status_code=403, detail="Access to another seller's listing is forbidden.")
+    return item
 
 @app.post(
     "/api/v1/bpp/listings/{catalog_id}/unlist",
     status_code=status.HTTP_200_OK,
-    tags=["Artisan App", "ONDC Beckn Integration"]
+    tags=["Artisan App", "Local Listing Persistence"]
 )
-async def unlist_artisan_listing(catalog_id: str) -> dict:
-    """Reverts an active listing to UNLISTED / Draft."""
-    if catalog_id not in CATALOG_DB:
+async def unlist_artisan_listing(
+    catalog_id: str,
+    x_seller_id: Optional[str] = Header(default=None, alias="X-Seller-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> dict:
+    """Reverts a local listing to UNLISTED / Draft."""
+    caller_seller = _resolve_seller_id(x_seller_id, x_api_key)
+    item = CATALOG_DB.get(catalog_id) or get_durable_store().get_listing(catalog_id)
+    if item is None:
         raise HTTPException(status_code=404, detail=f"Listing '{catalog_id}' not found.")
-    CATALOG_DB[catalog_id]["status"] = "UNLISTED"
+    if item.get("seller_id") and item.get("seller_id") != caller_seller:
+        raise HTTPException(status_code=403, detail="Cannot unlist another seller's listing.")
+    item["status"] = "UNLISTED"
+    CATALOG_DB[catalog_id] = item
     _save_catalog_store()
+    get_durable_store().upsert_listing(
+        catalog_id=catalog_id,
+        seller_id=item.get("seller_id", caller_seller),
+        status="UNLISTED",
+        listing=item,
+        external_marketplace_status=item.get("external_marketplace_status", "NOT_SUBMITTED"),
+    )
     return {
         "status": "UNLISTED",
         "catalog_id": catalog_id,
-        "message": "Listing unlisted from ONDC network. Reverted to draft."
+        "message": "Listing unlisted locally and reverted to draft."
     }
 
 @app.delete(
     "/api/v1/bpp/listings/{catalog_id}",
     status_code=status.HTTP_200_OK,
-    tags=["Artisan App", "ONDC Beckn Integration"]
+    tags=["Artisan App", "Local Listing Persistence"]
 )
-async def delete_artisan_listing(catalog_id: str) -> dict:
-    """Permanently deletes listing."""
-    if catalog_id in CATALOG_DB:
-        del CATALOG_DB[catalog_id]
-        _save_catalog_store()
-        return {"status": "REMOVED", "catalog_id": catalog_id}
-    raise HTTPException(status_code=404, detail=f"Listing '{catalog_id}' not found.")
+async def delete_artisan_listing(
+    catalog_id: str,
+    x_seller_id: Optional[str] = Header(default=None, alias="X-Seller-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> dict:
+    """Permanently deletes local listing."""
+    caller_seller = _resolve_seller_id(x_seller_id, x_api_key)
+    item = CATALOG_DB.get(catalog_id) or get_durable_store().get_listing(catalog_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail=f"Listing '{catalog_id}' not found.")
+    if item.get("seller_id") and item.get("seller_id") != caller_seller:
+        raise HTTPException(status_code=403, detail="Cannot delete another seller's listing.")
+    CATALOG_DB.pop(catalog_id, None)
+    _save_catalog_store()
+    get_durable_store().delete_listing(catalog_id)
+    return {"status": "REMOVED", "catalog_id": catalog_id}
 
 @app.post(
     "/api/v1/bpp/products/{product_id}/approve",
@@ -1110,7 +1423,9 @@ def _schedule_system2_background(product_id: str, req: System2AnalyzeRequest, fr
         if MAIN_EVENT_LOOP is not None and MAIN_EVENT_LOOP.is_running():
             asyncio.run_coroutine_threadsafe(_execute_system2_pipeline(product_id, req), MAIN_EVENT_LOOP)
     else:
-        asyncio.create_task(_execute_system2_pipeline(product_id, req))
+        task = asyncio.create_task(_execute_system2_pipeline(product_id, req))
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
     return entry
 
 
@@ -1145,24 +1460,33 @@ async def analyze_product_system2(req: System2AnalyzeRequest):
     Queue GPU 1 Gemma 4 + GPU 0 SigLIP Visual Catalog Intelligence for a product.
     Safe against duplicate concurrent calls for the same product_id.
     """
-    existing = SYSTEM2_JOBS_DB.get(req.product_id)
+    try:
+        safe_pid = safe_path_segment(req.product_id, "product_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if req.views:
+        for view_key, raw_view_path in req.views.items():
+            _assert_within_storage_root(raw_view_path, field_name=f"views[{view_key}]")
+
+    existing = SYSTEM2_JOBS_DB.get(safe_pid)
     if existing and not req.force and existing.get("status") in (
         System2JobState.QUEUED,
         System2JobState.PROCESSING,
     ):
         return System2AnalyzeResponse(
-            product_id=req.product_id,
+            product_id=safe_pid,
             status=existing["status"],
             deduplicated=True,
-            message=f"System 2 analysis for '{req.product_id}' is already {existing['status'].value}.",
+            message=f"System 2 analysis for '{safe_pid}' is already {existing['status'].value}.",
         )
 
-    entry = _schedule_system2_background(req.product_id, req, from_thread=False)
+    entry = _schedule_system2_background(safe_pid, req, from_thread=False)
     return System2AnalyzeResponse(
-        product_id=req.product_id,
+        product_id=safe_pid,
         status=entry["status"],
         deduplicated=False,
-        message=f"System 2 analysis queued on GPU 1 for '{req.product_id}'.",
+        message=f"System 2 analysis queued on GPU 1 for '{safe_pid}'.",
     )
 
 
@@ -1247,6 +1571,8 @@ async def search_visual_duplicates(req: VisualDuplicateSearchRequest):
     encoder = get_siglip_encoder()
 
     target_path: Optional[str] = req.image_path
+    if target_path:
+        target_path = str(_assert_within_storage_root(target_path, field_name="image_path"))
     pid = req.product_id or ""
     if not target_path and pid:
         try:
@@ -1322,8 +1648,7 @@ async def process_system3_voice(
             orig_name = Path(upload.filename or f"clip_{idx}.wav")
             ext = orig_name.suffix.lower() if orig_name.suffix else ".wav"
             tmp_path = temp_dir / f"s3_{safe_pid}_{uuid.uuid4().hex[:8]}{ext}"
-            with open(tmp_path, "wb") as f:
-                shutil.copyfileobj(upload.file, f)
+            _save_upload_limited(upload, tmp_path, MAX_AUDIO_UPLOAD_BYTES)
             temp_paths.append(tmp_path)
 
             label: Optional[str] = None
@@ -1444,6 +1769,306 @@ async def resolve_system4_conflicts(product_id: str, req: System4ResolveRequest)
         raise HTTPException(status_code=404, detail=str(exc))
 
     return System4ResolveResponse(product_id=safe_pid, result=record)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# System 5 (Catalogue Drafts & Approval Gate), System 6 (Deterministic Pricing)
+# & Phase 3 Observability
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _load_or_fuse_system4(safe_pid: str) -> MultimodalProductRecord:
+    s4_path = resolve_within_base(CONFIG.storage_root / "products", safe_pid, "metadata", "system4_multimodal.json")
+    if s4_path.is_file():
+        return MultimodalProductRecord.model_validate_json(s4_path.read_text(encoding="utf-8"))
+    return fuse_product_modalities(safe_pid, storage_root=CONFIG.storage_root)
+
+
+def _load_draft(safe_pid: str) -> Optional[CatalogueDraft]:
+    stored = get_durable_store().get_draft(safe_pid)
+    if stored is not None:
+        return CatalogueDraft.model_validate(stored)
+    draft_path = resolve_within_base(CONFIG.storage_root / "products", safe_pid, "metadata", "catalogue_draft.json")
+    if draft_path.is_file():
+        return CatalogueDraft.model_validate_json(draft_path.read_text(encoding="utf-8"))
+    return None
+
+
+@app.post(
+    "/api/v1/drafts/{product_id}",
+    response_model=DraftResponse,
+    status_code=status.HTTP_200_OK,
+    tags=["System 5 - Catalogue Drafts & Local Approval"],
+)
+async def build_catalogue_draft(
+    product_id: str,
+    req: DraftBuildRequest,
+    x_seller_id: Optional[str] = Header(default=None, alias="X-Seller-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+):
+    """Build or refresh a seller-editable catalogue draft from System 4 multimodal output."""
+    caller_seller = _resolve_seller_id(x_seller_id, x_api_key)
+    try:
+        safe_pid = safe_path_segment(product_id, "product_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    existing = _load_draft(safe_pid)
+    if existing and existing.seller_id != caller_seller and x_seller_id:
+        raise HTTPException(status_code=403, detail="Cannot modify another seller's draft.")
+
+    try:
+        s4_record = _load_or_fuse_system4(safe_pid)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    owner_seller = caller_seller if x_seller_id else (req.seller_id or caller_seller)
+    draft = CatalogueDraftBuilder.build_from_multimodal(
+        record=s4_record,
+        seller_id=owner_seller,
+        studio_image_url=req.studio_image_url,
+        cost_input=req.cost_input,
+        final_price_inr=req.final_price_inr,
+        existing_draft=existing,
+    )
+    persist_draft_json(draft, storage_root=CONFIG.storage_root)
+    get_durable_store().upsert_draft(
+        product_id=safe_pid,
+        seller_id=draft.seller_id,
+        draft_version=draft.draft_version,
+        status=draft.status,
+        draft=draft.model_dump(mode="json"),
+    )
+    return DraftResponse(
+        product_id=safe_pid,
+        draft=draft,
+        blockers=CatalogueDraftBuilder.get_save_blockers(draft),
+    )
+
+
+@app.get(
+    "/api/v1/drafts/{product_id}",
+    response_model=DraftResponse,
+    status_code=status.HTTP_200_OK,
+    tags=["System 5 - Catalogue Drafts & Local Approval"],
+)
+async def get_catalogue_draft(
+    product_id: str,
+    x_seller_id: Optional[str] = Header(default=None, alias="X-Seller-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+):
+    """Fetch the current editable catalogue draft and its save blockers."""
+    caller_seller = _resolve_seller_id(x_seller_id, x_api_key)
+    try:
+        safe_pid = safe_path_segment(product_id, "product_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    draft = _load_draft(safe_pid)
+    if draft is None:
+        raise HTTPException(status_code=404, detail=f"No draft found for product '{safe_pid}'.")
+    if x_seller_id and draft.seller_id != caller_seller:
+        raise HTTPException(status_code=403, detail="Access to another seller's draft is forbidden.")
+
+    return DraftResponse(
+        product_id=safe_pid,
+        draft=draft,
+        blockers=CatalogueDraftBuilder.get_save_blockers(draft),
+    )
+
+
+@app.patch(
+    "/api/v1/drafts/{product_id}",
+    response_model=DraftResponse,
+    status_code=status.HTTP_200_OK,
+    tags=["System 5 - Catalogue Drafts & Local Approval"],
+)
+async def edit_catalogue_draft(
+    product_id: str,
+    req: DraftEditRequest,
+    x_seller_id: Optional[str] = Header(default=None, alias="X-Seller-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+):
+    """Apply seller edits/pricing updates to a draft, bumping draft_version and clearing stale approval."""
+    caller_seller = _resolve_seller_id(x_seller_id, x_api_key)
+    try:
+        safe_pid = safe_path_segment(product_id, "product_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    draft = _load_draft(safe_pid)
+    if draft is None:
+        raise HTTPException(status_code=404, detail=f"No draft found for product '{safe_pid}'.")
+    if x_seller_id and draft.seller_id != caller_seller:
+        raise HTTPException(status_code=403, detail="Cannot edit another seller's draft.")
+
+    try:
+        updated = CatalogueDraftBuilder.apply_seller_edits(draft, req.edits, cost_input=req.cost_input)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    persist_draft_json(updated, storage_root=CONFIG.storage_root)
+    get_durable_store().upsert_draft(
+        product_id=safe_pid,
+        seller_id=updated.seller_id,
+        draft_version=updated.draft_version,
+        status=updated.status,
+        draft=updated.model_dump(mode="json"),
+    )
+    return DraftResponse(
+        product_id=safe_pid,
+        draft=updated,
+        blockers=CatalogueDraftBuilder.get_save_blockers(updated),
+    )
+
+
+@app.post(
+    "/api/v1/drafts/{product_id}/approve",
+    response_model=DraftResponse,
+    status_code=status.HTTP_200_OK,
+    tags=["System 5 - Catalogue Drafts & Local Approval"],
+)
+async def approve_catalogue_draft(
+    product_id: str,
+    req: DraftApproveRequest,
+    x_seller_id: Optional[str] = Header(default=None, alias="X-Seller-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+):
+    """Explicitly approve the current draft_version if required fields & blocking conflicts are clear."""
+    caller_seller = _resolve_seller_id(x_seller_id, x_api_key)
+    try:
+        safe_pid = safe_path_segment(product_id, "product_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    draft = _load_draft(safe_pid)
+    if draft is None:
+        raise HTTPException(status_code=404, detail=f"No draft found for product '{safe_pid}'.")
+    if x_seller_id and draft.seller_id != caller_seller:
+        raise HTTPException(status_code=403, detail="Cannot approve another seller's draft.")
+
+    try:
+        approved = CatalogueDraftBuilder.approve_draft(draft, expected_version=req.expected_version)
+    except PublishGateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"message": "Draft cannot be approved yet.", "blockers": exc.blockers},
+        )
+
+    persist_draft_json(approved, storage_root=CONFIG.storage_root)
+    store = get_durable_store()
+    store.upsert_draft(
+        product_id=safe_pid,
+        seller_id=approved.seller_id,
+        draft_version=approved.draft_version,
+        status=approved.status,
+        draft=approved.model_dump(mode="json"),
+    )
+    store.record_approval(
+        product_id=safe_pid,
+        seller_id=approved.seller_id,
+        approval_status=approved.status,
+        feedback_note=f"Approved draft_version={approved.draft_version}",
+    )
+    return DraftResponse(product_id=safe_pid, draft=approved, blockers=[])
+
+
+@app.post(
+    "/api/v1/drafts/{product_id}/save-local",
+    response_model=LocalListingSaveResponse,
+    status_code=status.HTTP_200_OK,
+    tags=["System 5 - Catalogue Drafts & Local Approval"],
+)
+async def save_approved_draft_locally(
+    product_id: str,
+    x_seller_id: Optional[str] = Header(default=None, alias="X-Seller-Id"),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+):
+    """Idempotently save an approved draft as a LOCAL_LISTING_SAVED record (external status: NOT_SUBMITTED)."""
+    caller_seller = _resolve_seller_id(x_seller_id, x_api_key)
+    try:
+        safe_pid = safe_path_segment(product_id, "product_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    draft = _load_draft(safe_pid)
+    if draft is None:
+        raise HTTPException(status_code=404, detail=f"No draft found for product '{safe_pid}'.")
+    if x_seller_id and draft.seller_id != caller_seller:
+        raise HTTPException(status_code=403, detail="Cannot save another seller's draft.")
+
+    try:
+        listing = CatalogueDraftBuilder.finalize_local_listing(draft)
+    except PublishGateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"message": "Draft cannot be saved locally yet.", "blockers": exc.blockers},
+        )
+
+    listing_dict = listing.model_dump(mode="json")
+    CATALOG_DB[safe_pid] = listing_dict
+    _save_catalog_store()
+
+    saved_draft = draft.model_copy(update={"status": "LOCAL_LISTING_SAVED"})
+    persist_draft_json(saved_draft, storage_root=CONFIG.storage_root)
+
+    store = get_durable_store()
+    store.upsert_draft(
+        product_id=safe_pid,
+        seller_id=saved_draft.seller_id,
+        draft_version=saved_draft.draft_version,
+        status=saved_draft.status,
+        draft=saved_draft.model_dump(mode="json"),
+    )
+    store.upsert_listing(
+        catalog_id=safe_pid,
+        seller_id=listing.seller_id,
+        status=listing.status,
+        listing=listing_dict,
+        external_marketplace_status=listing.external_marketplace_status,
+    )
+    return LocalListingSaveResponse(
+        status=listing.status,
+        external_marketplace_status=listing.external_marketplace_status,
+        listing=listing,
+    )
+
+
+@app.post(
+    "/api/v1/pricing/calculate",
+    response_model=PricingCalculateResponse,
+    status_code=status.HTTP_200_OK,
+    tags=["System 6 - Deterministic Pricing"],
+)
+async def calculate_deterministic_pricing(req: PricingCalculateRequest):
+    """Calculate deterministic production cost, minimum sustainable price, and recommended margin."""
+    summary = calculate_pricing(req.cost_input)
+    tiers = (
+        calculate_bulk_tiers(
+            unit_price_inr=summary.recommended_price_inr,
+            minimum_sustainable_price_inr=summary.minimum_sustainable_price_inr,
+        )
+        if req.include_bulk_tiers
+        else None
+    )
+    return PricingCalculateResponse(pricing=summary, bulk_tiers=tiers)
+
+
+@app.get(
+    "/api/v1/observability/events",
+    response_model=ObservabilityEventsResponse,
+    status_code=status.HTTP_200_OK,
+    tags=["Observability"],
+)
+async def list_observability_events(
+    product_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=500),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+):
+    """Return recent persisted inference/pipeline observability events."""
+    _check_api_key(x_api_key)
+    events = get_durable_store().list_events(product_id=product_id, limit=limit)
+    return ObservabilityEventsResponse(count=len(events), events=events)
 
 
 

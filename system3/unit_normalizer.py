@@ -62,7 +62,7 @@ _FRACTIONAL_WEIGHT_PATTERNS = [
 ]
 
 _NUMERIC_WEIGHT_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(kg|kilo|kilogram|kilograms|g|gm|gms|gram|grams|किलो|ग्राम)\b",
+    r"(\d+(?:\.\d+)?)\s*(kg|kilo|kilogram|kilograms|g|gm|gms|gram|grams|किलो|ग्राम)(?=\s|$|[.,;!?])",
     re.IGNORECASE,
 )
 
@@ -72,17 +72,17 @@ _DIMENSIONS_RE = re.compile(
 )
 
 _DAYS_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(days?|din|divas|दिन|दिवस|weeks?|hafte|hafta|सप्ताह|आठवडे)\b",
+    r"(\d+(?:\.\d+)?)\s*(days?|din|divas|दिन|दिवस|weeks?|hafte|hafta|सप्ताह|हफ्ता|हफ्ते|आठवडे)(?=\s|$|[.,;!?])",
     re.IGNORECASE,
 )
 
 _WORD_DAYS_RE = re.compile(
-    r"(?<!\w)(ek|do|don|teen|char|paanch|panch|one|two|three|four|five|six|seven|eight|nine|ten|एक|दो|दोन|तीन|चार|पांच|पाच)\s*(days?|din|divas|weeks?|hafte|hafta|दिन|दिवस|सप्ताह|आठवडे)(?!\w)",
+    r"(?<!\w)(ek|do|don|teen|char|paanch|panch|one|two|three|four|five|six|seven|eight|nine|ten|एक|दो|दोन|तीन|चार|पांच|पाच)\s*(days?|din|divas|weeks?|hafte|hafta|दिन|दिवस|सप्ताह|हफ्ता|हफ्ते|आठवडे)(?=\s|$|[.,;!?])",
     re.IGNORECASE,
 )
 
 _PRICE_RE = re.compile(
-    r"(?:₹|rs\.?|inr)\s*(\d+(?:,\d+)*(?:\.\d+)?)|(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees|rupaye|rupaiye|rs\.?|inr|रुपये|रुपए)\b",
+    r"(?:₹|rs\.?|inr)\s*(\d+(?:,\d+)*(?:\.\d+)?)|(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rupees|rupaye|rupaiye|rs\.?|inr|रुपये|रुपए)(?=\s|$|[.,;!?])",
     re.IGNORECASE,
 )
 
@@ -155,7 +155,7 @@ def parse_production_days(text: str) -> Optional[float]:
         val = _NUMBER_WORDS.get(mw.group(1).lower())
         unit = mw.group(2).lower()
         if val is not None:
-            if unit.startswith("week") or unit.startswith("haft"):
+            if unit.startswith("week") or unit.startswith("haft") or unit in {"सप्ताह", "हफ्ता", "हफ्ते", "आठवडे"}:
                 return round(val * 7.0, 1)
             return round(val, 1)
     return None

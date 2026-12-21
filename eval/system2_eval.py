@@ -216,19 +216,29 @@ def evaluate_pipeline(
         "craft_recall_pct": round(
             100.0 * counts["craft_hits"] / max(1, counts["craft_total"]), 2
         ),
-        "review_trigger_recall_pct": round(
-            100.0 * counts["review_triggered_hits"] / max(1, counts["review_expected"]),
-            2,
+        "review_trigger_recall_pct": (
+            round(100.0 * counts["review_triggered_hits"] / counts["review_expected"], 2)
+            if counts["review_expected"] > 0
+            else None
         ),
-        "review_false_positive_pct": round(
-            100.0 * counts["review_false_positives"] / max(1, counts["clear_expected"]),
-            2,
+        "review_false_positive_pct": (
+            round(100.0 * counts["review_false_positives"] / counts["clear_expected"], 2)
+            if counts["clear_expected"] > 0
+            else None
         ),
         "seal_recall_pct": (
             round(100.0 * counts["seal_hits"] / counts["seal_expected_total"], 2)
             if counts["seal_expected_total"] > 0
-            else 100.0
+            else None
         ),
+        "label_coverage": {
+            "total_samples": n,
+            "schema_valid_count": counts["schema_valid"],
+            "craft_labeled_count": counts["craft_total"],
+            "review_expected_count": counts["review_expected"],
+            "clear_expected_count": counts["clear_expected"],
+            "seal_expected_count": counts["seal_expected_total"],
+        },
         "seal_hallucination_count": counts["seal_hallucinations"],
         "p50_latency_ms": round(float(np.percentile(latencies_ms, 50)), 1),
         "p95_latency_ms": round(float(np.percentile(latencies_ms, 95)), 1),
@@ -240,6 +250,18 @@ def evaluate_pipeline(
 
 
 def check_release_gates(report: Dict[str, Any]) -> bool:
+    review_ok = (
+        report["review_trigger_recall_pct"] is None
+        or report["review_trigger_recall_pct"] >= RELEASE_GATES["review_trigger_recall_pct"]
+    )
+    fp_ok = (
+        report["review_false_positive_pct"] is None
+        or report["review_false_positive_pct"] <= RELEASE_GATES["review_false_positive_pct_max"]
+    )
+    seal_ok = (
+        report["seal_recall_pct"] is None
+        or report["seal_recall_pct"] >= RELEASE_GATES["seal_recall_pct"]
+    )
     return (
         report["schema_validity_pct"] >= RELEASE_GATES["schema_validity_pct"]
         and report["domain_accuracy_pct"] >= RELEASE_GATES["domain_accuracy_pct"]
@@ -248,9 +270,9 @@ def check_release_gates(report: Dict[str, Any]) -> bool:
         and report["composition_accuracy_pct"] >= RELEASE_GATES["composition_accuracy_pct"]
         and report["material_accuracy_pct"] >= RELEASE_GATES["material_accuracy_pct"]
         and report["craft_recall_pct"] >= RELEASE_GATES["craft_recall_pct"]
-        and report["review_trigger_recall_pct"] >= RELEASE_GATES["review_trigger_recall_pct"]
-        and report["review_false_positive_pct"] <= RELEASE_GATES["review_false_positive_pct_max"]
-        and report["seal_recall_pct"] >= RELEASE_GATES["seal_recall_pct"]
+        and review_ok
+        and fp_ok
+        and seal_ok
         and report["seal_hallucination_count"] <= RELEASE_GATES["seal_hallucination_count_max"]
         and report["p95_latency_ms"] <= RELEASE_GATES["p95_latency_ms_max"]
     )

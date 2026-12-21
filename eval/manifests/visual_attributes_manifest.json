@@ -1,0 +1,19 @@
+{
+  "manifest_version": "1.0",
+  "dataset_name": "bazarsetu_visual_attributes",
+  "dataset_type": "visual_attribute_reference",
+  "source_jsonl": "eval/golden_dataset.jsonl",
+  "raw_manifest": "dataset/dataset_manifest.json",
+  "total_products": 43,
+  "total_raw_images": 52,
+  "golden_rendered_images_present": false,
+  "notes": [
+    "Distinct from the segmentation mask benchmark: these 43 products / 52 images carry attribute labels, NOT pixel masks.",
+    "storage/golden/ is currently empty locally; System 1 GPU rendering is required before real VLM evaluation.",
+    "Keep blind_holdout_product_ids completely out of prompt tuning."
+  ],
+  "split_unit": "product_id",
+  "blind_holdout_policy": "Last 20% of product_ids sorted lexicographically within each category (frozen before prompt tuning).",
+  "run_instructions": "On GPU host with BiRefNet + Gemma 4 + SigLIP weights: python3 eval/prepare_system2_golden.py && python3 eval/run_system2_kaggle_eval.py"
+}
+

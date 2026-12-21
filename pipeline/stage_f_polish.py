@@ -80,8 +80,8 @@ class PhotographicPolishStage:
         if abs(gamma - 1.0) < 0.03:
             return image_bgr, 1.0
 
-        inv_gamma = 1.0 / gamma
-        table = np.array([((i / 255.0) ** inv_gamma) * 255 for i in np.arange(0, 256)]).astype("uint8")
+        # To map m -> target via (m/255)^gamma = (target/255), raise directly to gamma (NOT 1/gamma)
+        table = np.array([((i / 255.0) ** gamma) * 255 for i in np.arange(0, 256)]).astype("uint8")
         corrected = cv2.LUT(image_bgr, table)
         return corrected, gamma
 
@@ -115,12 +115,14 @@ class PhotographicPolishStage:
         if not np.any(fg):
             return polished_bgr
 
-        # Fast LAB delta estimation
+        # Fast CIELAB delta estimation (rescale OpenCV 8-bit L from 0..255 to 0..100)
         orig_fg = original_bgr[fg].reshape(-1, 1, 3)
         pol_fg = polished_bgr[fg].reshape(-1, 1, 3)
         lab_orig = cv2.cvtColor(orig_fg, cv2.COLOR_BGR2LAB).astype(np.float32)
         lab_pol = cv2.cvtColor(pol_fg, cv2.COLOR_BGR2LAB).astype(np.float32)
-        current_delta = float(np.mean(np.linalg.norm(lab_orig - lab_pol, axis=2)))
+        diff = lab_orig - lab_pol
+        diff[:, :, 0] *= (100.0 / 255.0)
+        current_delta = float(np.mean(np.linalg.norm(diff, axis=2)))
 
         if current_delta <= max_delta:
             return polished_bgr

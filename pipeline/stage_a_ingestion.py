@@ -52,7 +52,7 @@ class IngestionStage:
             return IngestionResult(
                 asset_id=asset_id, product_id=product_id, original_path=source_path,
                 original_hash="", width=0, height=0, format="", valid=False,
-                error_message=f"Unsupported format '{ext}'. Allowed: {', '.join(ALLOWED_EXTENSIONS)}"
+                error_message=f"Unsupported format '{ext}'. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}"
             )
 
         # Check file size
@@ -61,7 +61,10 @@ class IngestionStage:
             return IngestionResult(
                 asset_id=asset_id, product_id=product_id, original_path=source_path,
                 original_hash="", width=0, height=0, format="", valid=False,
-                error_message=f"File size {file_size / 1024:.1f} KB outside limits (20KB - 30MB)"
+                error_message=(
+                    f"File size {file_size / 1024:.1f} KB outside limits "
+                    f"({MIN_FILE_SIZE_BYTES // 1024}KB - {MAX_FILE_SIZE_BYTES // (1024 * 1024)}MB)"
+                )
             )
 
         # Validate with PIL
@@ -83,7 +86,14 @@ class IngestionStage:
             )
 
         # Store in immutable Product Master original/
-        dest_path, file_hash = self.master_manager.store_original(product_id, source_path, asset_id)
+        try:
+            dest_path, file_hash = self.master_manager.store_original(product_id, source_path, asset_id)
+        except ValueError as e:
+            return IngestionResult(
+                asset_id=asset_id, product_id=product_id, original_path=source_path,
+                original_hash="", width=w, height=h, format=img_format, valid=False,
+                error_message=str(e)
+            )
 
         return IngestionResult(
             asset_id=asset_id,

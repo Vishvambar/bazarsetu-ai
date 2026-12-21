@@ -8,9 +8,10 @@ import concurrent.futures
 from datetime import datetime, timezone
 import logging
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
@@ -48,10 +49,13 @@ class PipelineExecutionResult:
     mask_path: Optional[str] = None
     metadata_path: Optional[str] = None
     bounding_box: Tuple[int, int, int, int] = (0, 0, 0, 0)
-    model_name: str = "BiRefNet-HR"
-    model_version: str = "epoch_244_fp16"
+    model_name: str = "unknown"
+    model_version: str = "unknown"
     delta_e00: float = 0.0
-    boundary_f1: float = 0.0
+    boundary_f1: Optional[float] = None
+    mask_iou: Optional[float] = None
+    segmentation_evaluated: bool = False
+    metric_note: Optional[str] = None
 
 class System1Pipeline:
     def __init__(
@@ -167,10 +171,31 @@ class System1Pipeline:
         market_dest = dirs["marketplace"] / f"{asset_id}_marketplace.webp"
         thumb_dest = dirs["thumbnails"] / f"{asset_id}_thumb.webp"
 
-        cv2.imwrite(str(mask_dest), seg_res.mask)
-        cv2.imwrite(str(cutout_dest), polish_res.polished_cutout)
-        cv2.imwrite(str(market_dest), render_res.marketplace_image, [cv2.IMWRITE_WEBP_QUALITY, 92])
-        cv2.imwrite(str(thumb_dest), render_res.thumbnail_image, [cv2.IMWRITE_WEBP_QUALITY, 85])
+        wrote_ok = [
+            ("mask", cv2.imwrite(str(mask_dest), seg_res.mask)),
+            ("cutout", cv2.imwrite(str(cutout_dest), polish_res.polished_cutout)),
+            ("marketplace", cv2.imwrite(str(market_dest), render_res.marketplace_image, [cv2.IMWRITE_WEBP_QUALITY, 92])),
+            ("thumbnail", cv2.imwrite(str(thumb_dest), render_res.thumbnail_image, [cv2.IMWRITE_WEBP_QUALITY, 85])),
+        ]
+        failed_writes = [name for name, ok in wrote_ok if not ok]
+        if failed_writes:
+            return PipelineExecutionResult(
+                asset_id=asset_id,
+                product_id=ingest_res.product_id,
+                status="FAILED",
+                seller_message=f"Failed to write output image(s): {', '.join(failed_writes)}",
+                quality_code="WRITE_ERROR",
+                gpu_inference_latency_ms=gpu_latency,
+                total_latency_ms=(time.perf_counter() - start_time) * 1000.0,
+                original_path=str(ingest_res.original_path),
+                model_name=seg_res.model_name,
+                model_version=seg_res.model_version,
+                delta_e00=fid_res.delta_e00,
+                boundary_f1=fid_res.boundary_f1,
+                mask_iou=fid_res.mask_iou,
+                segmentation_evaluated=fid_res.segmentation_evaluated,
+                metric_note=fid_res.metric_note,
+            )
 
         total_latency = (time.perf_counter() - start_time) * 1000.0
 
@@ -196,7 +221,9 @@ class System1Pipeline:
                 delta_e00=fid_res.delta_e00,
                 boundary_f1=fid_res.boundary_f1,
                 mask_iou=fid_res.mask_iou,
-                verified=fid_res.verified
+                verified=fid_res.verified,
+                segmentation_evaluated=fid_res.segmentation_evaluated,
+                metric_note=fid_res.metric_note,
             ),
             file_paths={
                 "original": str(ingest_res.original_path),
@@ -231,7 +258,10 @@ class System1Pipeline:
             model_name=seg_res.model_name,
             model_version=seg_res.model_version,
             delta_e00=fid_res.delta_e00,
-            boundary_f1=fid_res.boundary_f1
+            boundary_f1=fid_res.boundary_f1,
+            mask_iou=fid_res.mask_iou,
+            segmentation_evaluated=fid_res.segmentation_evaluated,
+            metric_note=fid_res.metric_note,
         )
 
     def process_batch(
@@ -241,11 +271,12 @@ class System1Pipeline:
         force: bool = False
     ) -> List[PipelineExecutionResult]:
         """
-        Distributes 2-5 product images across dual Tesla T4s concurrently.
+        Distributes 2-5 product images across allocated GPU workers, preserving input order
+        and isolating per-image failures.
         """
-        product_id = product_id or f"prod_{int(time.time())}"
-        results: List[PipelineExecutionResult] = []
-        
+        product_id = product_id or f"prod_{uuid.uuid4().hex[:10]}"
+        ordered_results: Dict[int, PipelineExecutionResult] = {}
+
         num_workers = max(1, len(self.segmenters))
         with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as executor:
             future_to_idx = {
@@ -253,8 +284,19 @@ class System1Pipeline:
                 for idx, path in enumerate(image_paths)
             }
             for future in concurrent.futures.as_completed(future_to_idx):
-                res = future.result()
-                results.append(res)
-                
-        return sorted(results, key=lambda r: r.asset_id)
+                idx = future_to_idx[future]
+                try:
+                    ordered_results[idx] = future.result()
+                except Exception as exc:
+                    ordered_results[idx] = PipelineExecutionResult(
+                        asset_id=f"asset_err_{uuid.uuid4().hex[:8]}",
+                        product_id=product_id,
+                        status="FAILED",
+                        seller_message=f"Processing error: {exc}",
+                        quality_code="INTERNAL_ERROR",
+                        gpu_inference_latency_ms=0.0,
+                        total_latency_ms=0.0,
+                    )
+
+        return [ordered_results[i] for i in range(len(image_paths))]
 

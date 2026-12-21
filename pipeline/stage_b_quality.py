@@ -81,11 +81,12 @@ class QualityGateStage:
             bbox_area = bw * bh
             product_area_ratio = float(bbox_area / (h * w))
             
-            # Check edge intersections (touching within 3px)
-            if bx <= 3: touching_edges_count += 1
-            if by <= 3: touching_edges_count += 1
-            if (w - (bx + bw)) <= 3: touching_edges_count += 1
-            if (h - (by + bh)) <= 3: touching_edges_count += 1
+            # Check edge intersections using configured edge margin
+            margin = max(1, int(self.cfg.min_edge_margin_px))
+            if bx <= margin: touching_edges_count += 1
+            if by <= margin: touching_edges_count += 1
+            if (w - (bx + bw)) <= margin: touching_edges_count += 1
+            if (h - (by + bh)) <= margin: touching_edges_count += 1
             min_margin = min(bx, by, max(0, w - (bx + bw)), max(0, h - (by + bh)))
 
         # Gate Evaluation logic in priority order
@@ -118,7 +119,7 @@ class QualityGateStage:
         img = cv2.imread(str(file_path))
         if img is None:
             return QualityAssessmentResult(
-                passed=False, feedback_code="BLURRY",
+                passed=False, feedback_code="READ_ERROR",
                 seller_message="Unable to read image.",
                 sharpness_variance=0.0, mean_luminance=0.0,
                 product_coverage_ratio=0.0, edge_margin_px=0

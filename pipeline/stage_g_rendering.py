@@ -39,40 +39,41 @@ class MarketplaceRenderingStage:
         2. Softer diffuse ambient occlusion spreading outward.
         """
         h, w = canvas_alpha.shape[:2]
-        shadow_map = np.zeros((h, w), dtype=np.float32)
+        core_map = np.zeros((h, w), dtype=np.float32)
+        diffuse_map = np.zeros((h, w), dtype=np.float32)
 
-        # 1. Contact core ellipse
-        core_w = int(scaled_bw * 0.78)
-        core_h = int(max(6, scaled_bw * 0.06))
-        cv2.ellipse(
-            shadow_map,
-            (base_x, base_y - 2),
-            (core_w // 2, core_h // 2),
-            0, 0, 360,
-            0.50, # Core opacity
-            -1
-        )
-
-        # 2. Diffuse ambient shadow ellipse
+        # 1. Diffuse ambient shadow ellipse (wider, softer falloff)
         diffuse_w = int(scaled_bw * self.cfg.shadow_horizontal_scale)
         diffuse_h = int(max(14, scaled_bw * self.cfg.shadow_vertical_scale))
         cv2.ellipse(
-            shadow_map,
+            diffuse_map,
             (base_x, base_y + 4),
-            (diffuse_w // 2, diffuse_h // 2),
+            (max(1, diffuse_w // 2), max(1, diffuse_h // 2)),
             0, 0, 360,
-            0.25, # Diffuse opacity
+            0.25,
             -1
         )
 
-        # Gaussian blur for soft realistic falloff
+        # 2. Contact core ellipse (narrower, darker anchor right at product base)
+        core_w = int(scaled_bw * 0.78)
+        core_h = int(max(6, scaled_bw * 0.06))
+        cv2.ellipse(
+            core_map,
+            (base_x, base_y - 2),
+            (max(1, core_w // 2), max(1, core_h // 2)),
+            0, 0, 360,
+            0.50,
+            -1
+        )
+
         ksize = self.cfg.shadow_blur_ksize
         if ksize % 2 == 0:
             ksize += 1
-        blurred_shadow = cv2.GaussianBlur(shadow_map, (ksize, ksize), 0)
-        
-        # Merge with canvas alpha
-        return np.clip(blurred_shadow * self.cfg.shadow_opacity, 0.0, 1.0)
+        core_ksize = max(5, (ksize // 2) | 1)
+        blurred_diffuse = cv2.GaussianBlur(diffuse_map, (ksize, ksize), 0)
+        blurred_core = cv2.GaussianBlur(core_map, (core_ksize, core_ksize), 0)
+        combined = np.clip(blurred_diffuse + blurred_core, 0.0, 1.0)
+        return np.clip(combined * self.cfg.shadow_opacity, 0.0, 1.0)
 
     def render(self, cutout_bgra: np.ndarray) -> RenderingResult:
         """
@@ -81,9 +82,12 @@ class MarketplaceRenderingStage:
         cw = self.cfg.canvas_width
         ch = self.cfg.canvas_height
         
-        # 1. Extract tight bounding box of foreground
+        # 1. Extract tight bounding box of foreground (ignore faint alpha <= 16 speckle noise)
         alpha = cutout_bgra[:, :, 3]
-        pts = cv2.findNonZero(alpha)
+        alpha_fg = np.where(alpha > 16, 255, 0).astype(np.uint8)
+        pts = cv2.findNonZero(alpha_fg)
+        if pts is None:
+            pts = cv2.findNonZero(alpha)
         if pts is None:
             # Empty mask fallback
             blank = np.full((ch, cw, 3), 255, dtype=np.uint8)
@@ -93,13 +97,14 @@ class MarketplaceRenderingStage:
         bx, by, bw, bh = cv2.boundingRect(pts)
         tight_cutout = cutout_bgra[by : by + bh, bx : bx + bw]
 
-        # 2. Scale to target visual dominance (60% to 80% of canvas)
+        # 2. Scale to target linear cap (use INTER_CUBIC when upscaling, INTER_AREA when downscaling)
         max_box = int(min(cw, ch) * self.cfg.target_visual_dominance)
         scale = min(max_box / bw, max_box / bh)
         
-        nw = int(round(bw * scale))
-        nh = int(round(bh * scale))
-        scaled_cutout = cv2.resize(tight_cutout, (nw, nh), interpolation=cv2.INTER_AREA)
+        nw = max(1, int(round(bw * scale)))
+        nh = max(1, int(round(bh * scale)))
+        interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+        scaled_cutout = cv2.resize(tight_cutout, (nw, nh), interpolation=interp)
 
         # Calculate visual dominance ratio (product area vs canvas area)
         visual_dominance = (nw * nh) / (cw * ch)

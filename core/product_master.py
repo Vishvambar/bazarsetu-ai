@@ -29,7 +29,9 @@ def safe_path_segment(value: str, label: str = "identifier") -> str:
     cleaned = value.strip()
     if (
         not cleaned
+        or len(cleaned) > 128
         or cleaned in (".", "..")
+        or cleaned.startswith(".")
         or "/" in cleaned
         or "\\" in cleaned
         or "\x00" in cleaned
@@ -63,9 +65,12 @@ class QualityMetricsRecord:
 @dataclass
 class FidelityMetricsRecord:
     delta_e00: float
-    boundary_f1: float
-    mask_iou: float
+    boundary_f1: Optional[float]
+    mask_iou: Optional[float]
     verified: bool
+    segmentation_evaluated: bool = False
+    metric_note: Optional[str] = None
+    record_schema_version: str = "v3.1"
 
 @dataclass
 class ProcessingAssetRecord:
@@ -193,11 +198,12 @@ class ProductMasterManager:
         dirs = self.init_bundle(record.product_id)
         safe_asset_id = safe_path_segment(record.asset_id, "asset_id")
         meta_file = resolve_within_base(dirs["metadata"], f"{safe_asset_id}_metadata.json")
-        
-        # Write to JSON
-        with open(meta_file, "w", encoding="utf-8") as f:
+        tmp_file = meta_file.with_name(f".{safe_asset_id}_{os.getpid()}.tmp")
+        with open(tmp_file, "w", encoding="utf-8") as f:
             json.dump(asdict(record), f, indent=2)
-            
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_file, meta_file)
         logger.info(f"Persisted Product Master metadata: {meta_file}")
         return meta_file
 

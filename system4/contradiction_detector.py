@@ -89,12 +89,22 @@ def _map_material_family(name: str) -> Optional[str]:
     return None
 
 
-def _infer_identity_group(text: str) -> Optional[str]:
+def _infer_identity_groups(text: str) -> Set[str]:
     tokens = set(re.findall(r"[a-z]+", text.lower()))
-    for group, kws in _CRAFT_TYPE_GROUPS.items():
-        if tokens & kws:
-            return group
-    return None
+    return {group for group, kws in _CRAFT_TYPE_GROUPS.items() if tokens & kws}
+
+
+def _infer_identity_group(text: str) -> Optional[str]:
+    groups = sorted(_infer_identity_groups(text))
+    return groups[0] if groups else None
+
+
+_SUB_MATERIAL_CONFLICT_GROUPS = (
+    ({"copper"}, {"brass", "bronze", "silver", "steel"}),
+    ({"brass"}, {"copper", "silver", "steel"}),
+    ({"silk"}, {"cotton", "linen", "polyester", "viscose"}),
+    ({"cotton"}, {"silk", "wool"}),
+)
 
 
 def detect_contradictions(
@@ -104,17 +114,17 @@ def detect_contradictions(
     """Deterministically detect conflicts between System 2 vision/OCR and System 3 voice."""
     conflicts: List[ContradictionRecord] = []
 
-    # 1. Color family conflict
+    # 1. Color family conflict (case-normalized)
     vision_primary = s2.color_profile.primary_color.standard_family
-    vision_all_families = {vision_primary} | {
-        c.standard_family for c in s2.color_profile.secondary_colors
+    vision_all_families = {vision_primary.strip().lower()} | {
+        c.standard_family.strip().lower() for c in s2.color_profile.secondary_colors
     }
     voice_color_families = [
         _VOICE_COLOR_TO_FAMILY[c.strip().lower()]
         for c in s3.colors
         if c.strip().lower() in _VOICE_COLOR_TO_FAMILY
     ]
-    if voice_color_families and not (set(voice_color_families) & vision_all_families):
+    if voice_color_families and not ({c.lower() for c in voice_color_families} & vision_all_families):
         conflicts.append(
             ContradictionRecord(
                 conflict_id="conflict_color_family",
@@ -130,16 +140,16 @@ def detect_contradictions(
             )
         )
 
-    # 2. Material family conflict
+    # 2. Material family & high-stakes sub-material conflict
     vision_families = {m.material_family for m in s2.materials if m.material_family}
     voice_families = {
         fam
         for m in s3.materials
         if (fam := _map_material_family(m)) is not None
     }
+    vision_mat_str = ", ".join(m.material_name for m in s2.materials)
+    voice_mat_str = ", ".join(s3.materials)
     if vision_families and voice_families and not (vision_families & voice_families):
-        vision_mat_str = ", ".join(m.material_name for m in s2.materials)
-        voice_mat_str = ", ".join(s3.materials)
         conflicts.append(
             ContradictionRecord(
                 conflict_id="conflict_material_family",
@@ -154,6 +164,26 @@ def detect_contradictions(
                 ),
             )
         )
+    elif s2.materials and s3.materials:
+        v_tokens = set(re.findall(r"[a-z]+", vision_mat_str.lower()))
+        s_tokens = set(re.findall(r"[a-z]+", voice_mat_str.lower()))
+        for left, right in _SUB_MATERIAL_CONFLICT_GROUPS:
+            if (v_tokens & left) and (s_tokens & right) and not (v_tokens & s_tokens & (left | right)):
+                conflicts.append(
+                    ContradictionRecord(
+                        conflict_id="conflict_material_family",
+                        field_name="materials",
+                        conflict_type="material_family",
+                        vision_value=vision_mat_str,
+                        voice_value=voice_mat_str,
+                        severity="high",
+                        reason=(
+                            f"Vision suggested '{vision_mat_str}', "
+                            f"while seller voice specified '{voice_mat_str}'."
+                        ),
+                    )
+                )
+                break
 
     # 3. Quantity / weight conflict (voice vs OCR visible_text_snippets)
     if s3.weight_or_quantity and s3.weight_or_quantity.normalized_grams is not None:
@@ -179,12 +209,12 @@ def detect_contradictions(
                     )
                     break
 
-    # 4. Category / product identity mismatch
+    # 4. Category / product identity mismatch (overlap across ALL matching groups)
     if s3.product_name:
         vision_text = f"{s2.ondc_taxonomy.category} {s2.ondc_taxonomy.subcategory} {s2.product_identity.apparent_product}"
-        v_group = _infer_identity_group(vision_text)
-        s_group = _infer_identity_group(s3.product_name)
-        if v_group and s_group and v_group != s_group:
+        v_groups = _infer_identity_groups(vision_text)
+        s_groups = _infer_identity_groups(s3.product_name)
+        if v_groups and s_groups and not (v_groups & s_groups):
             conflicts.append(
                 ContradictionRecord(
                     conflict_id="conflict_category_identity",
@@ -194,8 +224,8 @@ def detect_contradictions(
                     voice_value=s3.product_name,
                     severity="high",
                     reason=(
-                        f"Vision identified '{s2.product_identity.apparent_product}' ({v_group}), "
-                        f"whereas seller voice named '{s3.product_name}' ({s_group})."
+                        f"Vision identified '{s2.product_identity.apparent_product}' ({sorted(v_groups)}), "
+                        f"whereas seller voice named '{s3.product_name}' ({sorted(s_groups)})."
                     ),
                 )
             )
@@ -238,7 +268,7 @@ def generate_clarification_mcqs(
                 ],
                 allow_multiple=False,
                 allow_custom_input=True,
-                default_option_id="use_voice",
+                default_option_id="use_vision" if c.conflict_type == "quantity_weight" else "use_voice",
                 required=True,
             )
         )

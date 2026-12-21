@@ -1,0 +1,26 @@
+{
+  "manifest_version": "1.0",
+  "dataset_name": "bazarsetu_voice_wer",
+  "dataset_type": "transcribed_voice_clips",
+  "status": "TEMPLATE_ONLY_NO_AUDIO_PRESENT",
+  "supported_languages": ["hi", "mr", "en"],
+  "split_unit": "speaker_id",
+  "notes": [
+    "No consented real artisan voice clips or reference transcripts are present in the repository.",
+    "WER MUST NOT be reported until real audio clips and human-verified transcripts are added.",
+    "Split by speaker_id so no speaker appears in both tuning and blind holdout sets."
+  ],
+  "required_sample_schema": {
+    "clip_id": "string",
+    "speaker_id": "string",
+    "language": "hi | mr | en",
+    "audio_path": "string",
+    "reference_transcript": "string",
+    "expected_attributes": "object (optional)",
+    "split": "tune | holdout"
+  },
+  "samples": [],
+  "blind_holdout_speaker_ids": [],
+  "run_instructions": "Add consented speaker-split clips to samples[] and configure ASR provider credentials before running WER evaluation."
+}
+

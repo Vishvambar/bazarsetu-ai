@@ -6,11 +6,13 @@ Pydantic contracts for Amar's Flutter application.
 from __future__ import annotations
 from enum import Enum
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from system2.schemas import ProductIntelligenceOutput, ProductMCQ
 from system3.schemas import VoiceIntelligenceOutput
 from system4.schemas import MultimodalProductRecord
+from system5.catalogue_builder import CatalogueDraft, LocalListingRecord
+from system6.pricing import BulkTier, CostBreakdownInput, PricingSummary, validate_price_band
 
 class JobStatus(str, Enum):
     UPLOADED = "UPLOADED"
@@ -29,8 +31,10 @@ class UploadResponse(BaseModel):
 
 class FidelityInfo(BaseModel):
     delta_e00: float
-    boundary_f1: float
-    mask_iou: float
+    boundary_f1: Optional[float] = None
+    mask_iou: Optional[float] = None
+    segmentation_evaluated: bool = False
+    metric_note: Optional[str] = None
     verified: bool
 
 class LatencyInfo(BaseModel):
@@ -69,6 +73,7 @@ class TapRefineRequest(BaseModel):
 
 class SellerApprovalRequest(BaseModel):
     seller_approved: bool = Field(..., description="True for 'Sahi Hai', False for rejection")
+    asset_id: Optional[str] = Field(default=None, description="Exact asset_id to approve in a multi-image product")
     feedback_note: Optional[str] = None
 
 class SellerApprovalResponse(BaseModel):
@@ -139,9 +144,15 @@ class ArtisanListingPayload(BaseModel):
     certification_seals: List[str] = Field(default_factory=list)
     craft_techniques: List[str] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def _check_price_band(self) -> "ArtisanListingPayload":
+        validate_price_band(self.floor_price, self.fair_price, self.premium_price)
+        return self
+
 
 class PublishResponse(BaseModel):
-    status: str = "PUBLISHED"
+    status: str = "LOCAL_LISTING_SAVED"
+    external_marketplace_status: str = "NOT_SUBMITTED"
     message: str
     catalog_id: str
     artisan: str
@@ -248,5 +259,48 @@ class System4ResolveRequest(BaseModel):
 class System4ResolveResponse(BaseModel):
     product_id: str
     result: MultimodalProductRecord
+
+
+class DraftBuildRequest(BaseModel):
+    seller_id: Optional[str] = None
+    studio_image_url: Optional[str] = None
+    cost_input: Optional[CostBreakdownInput] = None
+    final_price_inr: Optional[float] = Field(default=None, gt=0)
+
+
+class DraftEditRequest(BaseModel):
+    edits: Dict[str, Any] = Field(default_factory=dict)
+    cost_input: Optional[CostBreakdownInput] = None
+
+
+class DraftApproveRequest(BaseModel):
+    expected_version: int = Field(..., ge=1)
+
+
+class DraftResponse(BaseModel):
+    product_id: str
+    draft: CatalogueDraft
+    blockers: List[str] = Field(default_factory=list)
+
+
+class LocalListingSaveResponse(BaseModel):
+    status: str = "LOCAL_LISTING_SAVED"
+    external_marketplace_status: str = "NOT_SUBMITTED"
+    listing: LocalListingRecord
+
+
+class PricingCalculateRequest(BaseModel):
+    cost_input: CostBreakdownInput
+    include_bulk_tiers: bool = False
+
+
+class PricingCalculateResponse(BaseModel):
+    pricing: PricingSummary
+    bulk_tiers: Optional[List[BulkTier]] = None
+
+
+class ObservabilityEventsResponse(BaseModel):
+    count: int
+    events: List[Dict[str, Any]] = Field(default_factory=list)
 
 

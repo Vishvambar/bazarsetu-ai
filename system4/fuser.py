@@ -206,7 +206,10 @@ def fuse_product_modalities(
     # Idempotent upgrade: preserve any human_confirmed fields from prior System 4 record
     preserved_audit = list(existing.resolution_audit_log) if existing else []
     confirmed_field_names = set()
+    latest_confirmed_pair: Dict[str, tuple] = {}
     if existing:
+        for entry in existing.resolution_audit_log:
+            latest_confirmed_pair[entry.field] = (entry.previous_vision_value, entry.previous_voice_value)
         for fname, fval in existing.fields.items():
             if fval.provenance == ProvenanceSource.HUMAN_CONFIRMED:
                 # Keep human_confirmed value/provenance/confidence, update raw modality refs if newly available
@@ -224,7 +227,9 @@ def fuse_product_modalities(
         raw_conflicts = detect_contradictions(s2, s3)
         for c in raw_conflicts:
             if c.field_name in confirmed_field_names:
-                c.resolved = True
+                prev_pair = latest_confirmed_pair.get(c.field_name)
+                if prev_pair is not None and prev_pair == (c.vision_value, c.voice_value):
+                    c.resolved = True
             contradictions.append(c)
 
     mcqs = generate_clarification_mcqs(fusion_mode, fields, contradictions)
@@ -246,10 +251,12 @@ def fuse_product_modalities(
     )
 
     out_path = resolve_within_base(meta_dir, "system4_multimodal.json")
-    out_path.write_text(
+    tmp_path = out_path.with_name(f".system4_{product_id}.tmp")
+    tmp_path.write_text(
         json.dumps(record.model_dump(mode="json"), indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
+    tmp_path.replace(out_path)
     logger.info(
         "Persisted System 4 multimodal record for %s (mode=%s, conflicts=%d)",
         product_id,

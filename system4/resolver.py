@@ -24,6 +24,21 @@ from system4.schemas import (
 logger = logging.getLogger("BazarSetu.System4Resolver")
 
 
+_ALLOWED_TARGET_FIELDS = frozenset({
+    "product_name",
+    "category",
+    "domain_code",
+    "primary_color",
+    "materials",
+    "description_en",
+    "certification_seals",
+    "dimensions",
+    "weight_or_quantity",
+    "production_time_days",
+    "seller_cost_inr",
+})
+
+
 def resolve_multimodal_record(
     product_id: str,
     answers: Dict[str, Any],
@@ -57,6 +72,8 @@ def resolve_multimodal_record(
             continue
 
         target_field = qid_to_field.get(key, key)
+        if target_field not in _ALLOWED_TARGET_FIELDS:
+            raise ValueError(f"Unsupported resolution field: {target_field!r}")
         existing_field = record.fields.get(target_field)
         conflict = conflict_by_field.get(target_field)
 
@@ -103,7 +120,9 @@ def resolve_multimodal_record(
     )
     record.updated_at_iso = now_iso
 
-    s4_path.write_text(record.model_dump_json(indent=2), encoding="utf-8")
+    tmp_path = s4_path.with_name(f".system4_resolve_{product_id}.tmp")
+    tmp_path.write_text(record.model_dump_json(indent=2), encoding="utf-8")
+    tmp_path.replace(s4_path)
     logger.info("Resolved System 4 conflicts for %s (%d answers applied)", product_id, len(answers))
     return record
 

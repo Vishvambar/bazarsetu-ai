@@ -13,6 +13,7 @@ product System 2 just identified:
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+import re
 
 from system2.schemas import (
     CompositionType,
@@ -210,12 +211,18 @@ def _build_verify_seals_mcq(output: ProductIntelligenceOutput) -> Optional[Produ
     else:
         base_opts = ["GI Tag", "BIS Hallmark", "Handicraft Mark", "No Certification Seal"]
 
-    detected = set(s.strip() for s in seals.certification_seals if s and s.strip())
+    detected = [s.strip() for s in seals.certification_seals if s and s.strip()]
+    detected_low = {s.lower() for s in detected}
+    merged_opts: List[str] = list(base_opts)
+    for seal_name in detected:
+        if seal_name.lower() not in {o.lower() for o in merged_opts} and len(merged_opts) < 6:
+            merged_opts.insert(max(0, len(merged_opts) - 1), seal_name)
+
     opts: List[QuestionOption] = []
     default_id: Optional[str] = None
-    for idx, seal_name in enumerate(base_opts):
+    for idx, seal_name in enumerate(merged_opts[:6]):
         oid = _slug_option(idx)
-        is_pred = seal_name in detected
+        is_pred = seal_name.lower() in detected_low
         if is_pred and default_id is None:
             default_id = oid
         opts.append(
@@ -310,8 +317,8 @@ def _build_product_specific_catalog_mcqs(output: ProductIntelligenceOutput) -> L
         )
         return questions
 
-    # 3. Footwear / Chappals
-    if "footwear" in blob or "chappal" in blob or "sandal" in blob:
+    # 3. Footwear / Chappals (word-boundary check so "sandalwood" never triggers shoe sizes)
+    if any(re.search(rf"\b{k}\b", blob) for k in ("footwear", "chappal", "chappals", "sandal", "sandals")):
         opts_sz, _ = _build_options_with_default(["IND/UK 6", "IND/UK 7", "IND/UK 8", "IND/UK 9", "IND/UK 10"])
         questions.append(
             ProductMCQ(
@@ -491,10 +498,16 @@ def apply_mcq_answers(
 
         if qid == "verify_category":
             text = str(val)
-            if "—" in text:
-                cat_part, sub_part = [p.strip() for p in text.split("—", 1)]
+            sep = "—" if "—" in text else (" - " if " - " in text else None)
+            if sep is not None:
+                cat_part, sub_part = [p.strip() for p in text.split(sep, 1)]
                 data["ondc_taxonomy"]["category"] = cat_part
                 data["ondc_taxonomy"]["subcategory"] = sub_part
+                from system2.taxonomy_grounder import CURATED_ONDC_LEAVES
+                for leaf in CURATED_ONDC_LEAVES:
+                    if leaf.category.lower() == cat_part.lower() or leaf.subcategory.lower() == sub_part.lower():
+                        data["ondc_taxonomy"]["domain_code"] = leaf.domain_code.value
+                        break
             else:
                 data["ondc_taxonomy"]["category"] = text.strip()
             data["ondc_taxonomy"]["confidence"] = 1.0

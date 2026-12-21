@@ -200,6 +200,19 @@ def _coerce_domain(raw_val: Any) -> str:
     return val if val in valid else ONDCDomainCode.HOME_DECOR.value
 
 
+def _coerce_domain_checked(raw_val: Any) -> Tuple[str, bool]:
+    """Return (domain_code, was_fallback)."""
+    if raw_val is None or not str(raw_val).strip():
+        return ONDCDomainCode.HOME_DECOR.value, True
+    val = str(raw_val).strip().upper()
+    if val.startswith("RET"):
+        val = f"ONDC:{val}"
+    valid = {e.value for e in ONDCDomainCode}
+    if val in valid:
+        return val, False
+    return ONDCDomainCode.HOME_DECOR.value, True
+
+
 def _coerce_enum(raw_val: Any, enum_cls: Any, aliases: Dict[str, str], default: str) -> str:
     val = str(raw_val or default).strip().lower().replace("-", "_").replace(" ", "_")
     val = aliases.get(val, val)
@@ -234,10 +247,12 @@ def _coerce_color_family(raw_val: Any) -> str:
     return val.title()
 
 
-def _clamp_conf(raw_val: Any, default: float = 0.9) -> float:
+def _clamp_conf(raw_val: Any, default: float = 0.0) -> float:
     try:
         v = float(raw_val)
     except (TypeError, ValueError):
+        v = default
+    if v != v:  # NaN guard
         v = default
     return max(0.0, min(1.0, v))
 
@@ -262,7 +277,14 @@ def normalize_wire_payload(
         return out
 
     subcat = str(raw.get("subcat") or raw.get("product") or "Handcrafted Item")
-    conf_default = _clamp_conf(raw.get("conf"), 0.9)
+    conf_default = _clamp_conf(raw.get("conf"), 0.0)
+    domain_code, domain_fallback = _coerce_domain_checked(raw.get("domain"))
+    raw_conf_bad = False
+    if "conf" in raw:
+        try:
+            float(raw["conf"])
+        except (TypeError, ValueError):
+            raw_conf_bad = True
 
     raw_mats = raw.get("mats")
     materials: List[Dict[str, Any]] = []
@@ -319,8 +341,18 @@ def normalize_wire_payload(
         if norm_p in valid_pats and norm_p not in pat_cats:
             pat_cats.append(norm_p)
 
-    seals = [str(s).strip() for s in (raw.get("seals") or []) if s and str(s).strip().lower() != "none"]
-    snippets = [str(s).strip() for s in (raw.get("snippets") or [])[:3] if s]
+    raw_seals = raw.get("seals")
+    if isinstance(raw_seals, str):
+        raw_seals = [raw_seals]
+    elif not isinstance(raw_seals, list):
+        raw_seals = []
+    seals = [str(s).strip() for s in raw_seals if s and str(s).strip().lower() != "none"]
+    raw_snippets = raw.get("snippets")
+    if isinstance(raw_snippets, str):
+        raw_snippets = [raw_snippets]
+    elif not isinstance(raw_snippets, list):
+        raw_snippets = []
+    snippets = [str(s).strip() for s in raw_snippets[:3] if s]
     has_text = bool(raw.get("text", bool(seals or snippets or raw.get("brand"))))
 
     raw_review = raw.get("review")
@@ -332,6 +364,11 @@ def normalize_wire_payload(
         review_list = [str(x) for x in raw_review if x]
     else:
         review_list = []
+
+    if domain_fallback and "ondc_taxonomy.domain_code" not in review_list:
+        review_list.append("ondc_taxonomy.domain_code")
+    if raw_conf_bad and "audit_telemetry.overall_confidence" not in review_list:
+        review_list.append("audit_telemetry.overall_confidence")
 
     comp_val = _coerce_enum(
         raw.get("comp"),
@@ -395,7 +432,7 @@ def normalize_wire_payload(
             "physical_scale": scale_val,
         },
         "ondc_taxonomy": {
-            "domain_code": _coerce_domain(raw.get("domain")),
+            "domain_code": domain_code,
             "category": str(raw.get("cat") or "Home Decor"),
             "subcategory": subcat,
             "generic_name": str(raw.get("gen") or subcat),
@@ -464,7 +501,10 @@ def extract_tool_or_json_payload(response: Dict[str, Any]) -> Dict[str, Any]:
     end = cleaned.rfind("}")
     if start >= 0 and end > start:
         cleaned = cleaned[start : end + 1]
-    return _loads_relaxed_json(cleaned)
+    parsed = _loads_relaxed_json(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object from model, got {type(parsed).__name__}")
+    return parsed
 
 
 class System2Engine:

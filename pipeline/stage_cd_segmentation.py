@@ -106,7 +106,11 @@ class BiRefNetSegmenter:
                 if cand.is_file():
                     local_target = cand
                     break
-                elif cand.is_dir() and any(cand.glob("*.safetensors")) or any(cand.glob("*.pth")) or any(cand.glob("*.bin")):
+                elif cand.is_dir() and (
+                    any(cand.glob("*.safetensors"))
+                    or any(cand.glob("*.pth"))
+                    or any(cand.glob("*.bin"))
+                ):
                     local_target = cand
                     break
 
@@ -121,7 +125,9 @@ class BiRefNetSegmenter:
                 torch_dtype=torch.float16
             ).to(self.device)
             self.model.eval()
-            logger.info(f"BiRefNet-HR successfully loaded in FP16 on {self.device}.")
+            self.model_name = "BiRefNet-HR" if local_target else "BiRefNet"
+            self.model_version = Path(repo_or_path).name if local_target else "ZhengPeng7/BiRefNet_fp16"
+            logger.info(f"BiRefNet successfully loaded in FP16 on {self.device} ({self.model_name}).")
             self._warmup()
         except Exception as e:
             logger.warning(f"Could not load BiRefNet via transformers: {e}. Trying direct checkpoint...")
@@ -185,26 +191,32 @@ class BiRefNetSegmenter:
             # 4. Unpad back to original dimensions
             raw_mask = (pred_np * 255.0).astype(np.uint8)
             alpha_mask = unpad_mask(raw_mask, (h, w), scale, pad_left, pad_top)
+            active_model_name = self.model_name
+            active_model_version = self.model_version
             
         else:
-            # Fallback algorithmic segmentation for environment without weights
-            # Uses GrabCut initialized with Otsu foreground bounding box
+            # Fallback algorithmic segmentation for environment without weights/CUDA
+            # Uses GrabCut initialized with border-aware Otsu foreground bounding box
             gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
             blurred = cv2.GaussianBlur(gray, (7, 7), 0)
-            _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            border_pixels = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+            center_roi = gray[int(h * 0.25):max(int(h * 0.25) + 1, int(h * 0.75)), int(w * 0.25):max(int(w * 0.25) + 1, int(w * 0.75))]
+            thresh_type = cv2.THRESH_BINARY_INV if float(np.median(border_pixels)) >= float(np.median(center_roi)) else cv2.THRESH_BINARY
+            _, thresh = cv2.threshold(blurred, 0, 255, thresh_type + cv2.THRESH_OTSU)
             
-            # Saliency / Central prior
             contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             if contours:
                 c = max(contours, key=cv2.contourArea)
                 x, y, bw, bh = cv2.boundingRect(c)
-                # Expand slightly
                 x = max(0, x - 5)
                 y = max(0, y - 5)
                 bw = min(w - x, bw + 10)
                 bh = min(h - y, bh + 10)
             else:
                 x, y, bw, bh = int(w * 0.1), int(h * 0.1), int(w * 0.8), int(h * 0.8)
+
+            if bw < 2 or bh < 2 or (x == 0 and y == 0 and bw >= w and bh >= h):
+                x, y, bw, bh = max(1, int(w * 0.05)), max(1, int(h * 0.05)), max(2, int(w * 0.9)), max(2, int(h * 0.9))
 
             mask_gc = np.zeros(image_bgr.shape[:2], np.uint8)
             bgdModel = np.zeros((1, 65), np.float64)
@@ -213,6 +225,8 @@ class BiRefNetSegmenter:
             cv2.grabCut(image_bgr, mask_gc, rect, bgdModel, fgdModel, 3, cv2.GC_INIT_WITH_RECT)
             alpha_mask = np.where((mask_gc == 2) | (mask_gc == 0), 0, 255).astype('uint8')
             gpu_inference_time_ms = (time.perf_counter() - start_time) * 1000.0
+            active_model_name = "GrabCut-Fallback"
+            active_model_version = "opencv_grabcut_v1"
 
         # Compute Bounding Box from Alpha Mask
         fg_points = cv2.findNonZero(alpha_mask)
@@ -230,7 +244,7 @@ class BiRefNetSegmenter:
             cutout=cutout_bgra,
             bounding_box=(bx, by, bw, bh),
             inference_time_ms=gpu_inference_time_ms,
-            model_name=self.model_name,
-            model_version=self.model_version
+            model_name=active_model_name,
+            model_version=active_model_version
         )
 
