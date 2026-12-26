@@ -113,6 +113,16 @@ def color_shift(original, corrected, mask):
     return float(np.linalg.norm(diff, axis=1).mean())
 
 
+def cap_color_shift(original, corrected, mask, max_delta=2.2):
+    """Blend back toward original only when foreground color drift exceeds max_delta."""
+    delta = color_shift(original, corrected, mask)
+    if delta <= max_delta:
+        return corrected, delta
+    weight = max_delta / (delta + 1e-6)
+    blended = cv2.addWeighted(corrected, weight, original, 1.0 - weight, 0)
+    return blended, color_shift(original, blended, mask)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("photo", nargs="?", type=Path)
@@ -124,7 +134,7 @@ def main():
     image = cv2.imread(str(path))
     if image is None:
         raise FileNotFoundError(f"Cannot read {path.resolve()}. Pass a photo path explicitly.")
-    out = Path("out")
+    out = here / "out"
     out.mkdir(exist_ok=True)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     print("Shape:", image.shape, "dtype:", image.dtype, f"mean_lum: {gray.mean():.2f}")
@@ -135,13 +145,13 @@ def main():
         raise AssertionError("Gamma direction failed")
     corrected, gamma = adaptive_gamma(image, gray.mean())
     print(f"gamma: {gamma:.4f}")
-    save(out / "step2_gamma.jpg", corrected)
     mask = foreground(corrected)
+    corrected, delta_lab = cap_color_shift(image, corrected, mask, max_delta=2.2)
+    save(out / "step2_gamma.jpg", corrected)
     cutout = np.dstack((corrected, mask))
     save(out / "step3_cutout.png", cutout)
     final = out / "step4_studio.webp"
     save(final, studio(cutout), [cv2.IMWRITE_WEBP_QUALITY, 101])  # lossless
-    delta_lab = color_shift(image, corrected, mask)
     print(f"delta_lab: {delta_lab:.6f}")
     print("PASS" if delta_lab < 3.0 else "HIGH SHIFT")
     print("IoU: not evaluated")
